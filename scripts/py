@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Run Python in the pinned SuperMimic environment with Superdex on the path.
+# SUPERMIMIC_ROOT points at a checkout containing .upstream/{supermimic,mjlab_research}.
+here="$(cd "$(dirname "$0")/.." && pwd)"
+root="${SUPERMIMIC_ROOT:-$here}"
+[[ -d "$root/.upstream/supermimic" ]] || root="$here/../superdex"
+export PYTHONPATH="$here/src:$root/.upstream/supermimic/src:$root/.upstream/mjlab_research/src${PYTHONPATH:+:$PYTHONPATH}"
+export MUJOCO_GL="${MUJOCO_GL:-egl}"
+exec "${SUPERDEX_PYTHON:-$root/.upstream/supermimic/.venv/bin/python}" "$@"
