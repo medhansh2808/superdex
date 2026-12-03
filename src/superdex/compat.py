@@ -27,3 +27,13 @@ def _zeropower(grad, ns_coefficients, ns_steps, eps):
 
 
 _muon._zeropower_via_newtonschulz = _zeropower
+
+
+# SUPERDEX_EAGER=1 disables CUDA-graph capture of the official learner updates
+# (same math, slower); a fallback if capture fails on a new setup.
+import os  # noqa: E402
+
+if os.environ.get("SUPERDEX_EAGER") == "1":
+    from supermimic.learners import learner_utils as _lu
+
+    _lu.CapturedUpdate.__call__ = lambda self, inputs: self._fn(inputs)

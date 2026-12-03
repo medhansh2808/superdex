@@ -206,8 +206,9 @@ class Imagination:
         self.rep_state = self.representation.represent(self.state)
         self.prev_action = start["prev_action"]
         goal = start["goal"]
-        if self.resample_goals:
-            goal = self.task.sample_goals(len(goal)).to(goal)
+        if self.resample_goals:  # device-side sampling (capture-safe)
+            goal = (torch.full_like(goal, float(self.task.cfg.direction)) if self.task.cfg.direction
+                    else torch.where(torch.rand_like(goal) < 0.5, -1.0, 1.0))
         self.goal = goal
         self.ctx = self.state.new_zeros((len(self.state), 0))
         return observe(self.representation, self.task, self.rep_state, self.prev_action, self.goal)
@@ -393,7 +394,7 @@ def train(cfg: Config, out: Path | None) -> dict:
     w = cfg.world
     wm_learner = WorldModelLearner(dynamics, rep, world_learner_cfg(w, w.updates_per_iter), device=cfg.device)
     a = cfg.actor
-    imagination = Imagination(dynamics, rep, task, a.resample_goals)
+    imagination = Imagination(dynamics, rep, make_task(cfg, env).to(cfg.device), a.resample_goals)
     pi_learner = ActorCriticPolicyLearner(actor, critic, imagination, ActorCriticPolicyLearnerCfg(
         lr=a.lr, batch_size=a.batch, horizon=a.horizon, gamma=a.gamma, lam=a.lam,
         grad_clip_value=a.grad_clip_value,

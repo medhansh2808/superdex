@@ -27,7 +27,7 @@ def quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def quat_conj(q: torch.Tensor) -> torch.Tensor:
-    return q * q.new_tensor((1.0, -1.0, -1.0, -1.0))
+    return torch.cat((q[..., :1], -q[..., 1:]), -1)
 
 
 def rotation_6d(q: torch.Tensor) -> torch.Tensor:
@@ -153,10 +153,21 @@ class YawTask:
     def __init__(self, cfg: YawCfg, env) -> None:
         self.cfg = cfg
         self.dt = env.dt
-        self.lost_error = env.lost_error
-        self.centre_xy = env.centre[:2].clone()
+        self.centre = env.centre.clone()
         self.lost_xy = env.cfg.lost_xy
+        self.lost_drop = env.cfg.lost_drop
         self.max_step_reward = (cfg.w_rot + cfg.alive) * self.dt
+
+    def to(self, device) -> "YawTask":
+        """Keep constants on the learner device (CUDA-graph capture forbids host copies)."""
+        self.centre = self.centre.to(device)
+        return self
+
+    def lost_error(self, state: torch.Tensor) -> torch.Tensor:
+        """>1 means the cube left the hand; same rule as HandCube.lost_error."""
+        c = self.centre if self.centre.device == state.device else self.centre.to(state.device)
+        xy = torch.linalg.vector_norm(state[..., 0:2] - c[0:2], dim=-1) / self.lost_xy
+        return torch.maximum(xy, (c[2] - state[..., 2]) / self.lost_drop)
 
     def sample_goals(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
         if self.cfg.direction:
@@ -173,7 +184,8 @@ class YawTask:
         rate = yaw_delta(state[..., QUAT], next_state[..., QUAT]) / self.dt
         signed = rate * goal[..., 0]
         lost = self.lost_error(next_state)
-        drift = (self.centre_xy.to(state) - next_state[..., :2]).norm(dim=-1)
+        ctr = self.centre if self.centre.device == state.device else self.centre.to(state.device)
+        drift = (ctr[:2] - next_state[..., :2]).norm(dim=-1)
         return {
             "signed_rate": signed,
             "rotation": c.w_rot * (signed / c.target_rate).clamp(-1, 1),
