@@ -93,3 +93,28 @@ Upstream WM loss and representation, 128 worlds, 1 actor update per iteration, H
 - **[V] Joint servo:** a 0.2 rad target step reaches 8.7 rad/s within 6 ms and settles in
   about 50 ms. It is deterministic but steep within one control step; joint velocity is
   the largest residual loss term.
+
+### E3: Do the corrected WM's gradients improve the real policy? (frozen WM, `runs/e3-frozen-*`)
+Actor trained only through the frozen 3000-update WM (displacement + scaled nominals,
+random-policy data). 4 actor updates per iteration; evaluated in the simulator on 64
+fixed-seed resets.
+- **[V] Real-simulator improvement from WM gradients alone.** lr 2e-4: mean signed yaw
+  goes 0.0° → 5.4° (iteration 50) → 9.6° (iteration 100), and the negative command reaches
+  +34.7°, with 0 % loss up to iteration 75.
+- **[V] Model exploitation follows.** The positive command turns the cube the wrong way
+  (−46° at iteration 125–150), and loss rises to 47–62 %. lr 1e-3 reaches the same failure
+  by iteration 25–50 (44–53 % lost).
+- **[V] It is a model error, not a conditioning bug.** Actor outputs differ strongly by goal
+  (|a⁺ − a⁻| = 0.61 vs |a| = 0.32). In imagination the positive command gives +40° world
+  yaw over 32 steps; in the simulator it turns negative.
+
+### E4: Online WM refitting (full SuperMimic loop, `runs/e4-online-lr5e-4`)
+Same as E3, but the WM keeps training on replay that now includes policy data.
+- **[V] Online refitting corrects the direction error:** at iteration 100 both commands
+  turn the right way (positive +6.1°, negative +16.2°), compared with −46° for the positive
+  command under the frozen WM.
+- **[V] New failure: 50 % cube loss.** The policy becomes violent: WM joint-velocity MSE
+  goes 1.9 → 21, cube angular-velocity MSE 0.06 → 4.0, and imagined return (incl.
+  bootstrap) is above the achievable maximum.
+  **[H]** High-frequency action chatter drives both the cube loss and the model error
+  (tested in E5).

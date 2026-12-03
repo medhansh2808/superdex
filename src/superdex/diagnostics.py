@@ -234,7 +234,10 @@ def imagined_vs_real(cfg, dynamics, rep, actor, horizon=32, n=64, seed=11):
     return {"horizon": horizon, "return_wm": ret_wm.mean().item(), "return_sim": ret_sim.mean().item(),
             "signed_yaw_deg_wm": torch.rad2deg(yaw_wm).mean().item(),
             "signed_yaw_deg_sim": torch.rad2deg(yaw_sim).mean().item(),
-            "yaw_corr": torch.corrcoef(torch.stack((yaw_wm, yaw_sim)))[0, 1].item()}
+            "yaw_corr": torch.corrcoef(torch.stack((yaw_wm, yaw_sim)))[0, 1].item(),
+            **{f"{k}_signed_yaw_deg_{src}": torch.rad2deg(y[sel]).mean().item()
+               for k, sel in (("pos", goal[:, 0] > 0), ("neg", goal[:, 0] < 0))
+               for src, y in (("wm", yaw_wm), ("sim", yaw_sim))}}
 
 
 def load(path: Path, overrides: dict | None = None):
