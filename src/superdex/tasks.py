@@ -140,7 +140,7 @@ class YawCfg:
     w_xy: float = 0.5
     w_tilt: float = 0.5
     w_act: float = 0.02
-    w_rate: float = 0.1
+    w_rate: float = 1.0  # E5: 0.1 lets high-frequency chatter lose the cube
     w_excess: float = 1.0
     termination_softness: float = 0.1
     direction: float = 0.0  # 0: sample +-1 per episode; +1 / -1: single fixed direction

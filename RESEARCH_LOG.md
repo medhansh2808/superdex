@@ -118,3 +118,55 @@ Same as E3, but the WM keeps training on replay that now includes policy data.
   bootstrap) is above the achievable maximum.
   **[H]** High-frequency action chatter drives both the cube loss and the model error
   (tested in E5).
+
+### Feasibility without any model (`superdex.feasibility`, CEM over open-loop periodic gaits)
+128 candidates × 4 resets, 12 iterations, 3 s episodes; final gait evaluated on 64 held-out resets.
+- **[V] Both directions are feasible:**
+
+  | direction | held-out signed yaw (mean / median) | success ≥90° | lost |
+  |---|---|---|---|
+  | negative | 77° / 80° | 28 % | 39 % |
+  | positive | 54° / 48° | 16 % | 5 % |
+
+  Positive rotation is harder for this hand and pose.
+
+### E5: Action smoothness vs cube loss (`runs/e5-*`, online loop, action-rate penalty 0.1 → 1.0)
+- **[V] Loss drops as predicted:** at iterations 75–100, E5a (lr 5e-4) loses 6 % and E5b
+  (lr 2e-4) 0 %, against 50 % for E4 at the same iterations.
+- **[V] Clear real-simulator learning in both directions** (E5a, 64 fixed-seed resets, 5 s):
+
+  | iteration | env steps | mean signed yaw | positive cmd | negative cmd | success ≥90° | lost |
+  |---|---|---|---|---|---|---|
+  | 0 | 0 | 0.0° | 0.0° | 0.0° | 0 % | 0 % |
+  | 100 | 118k | 9.4° | −10.6° | 29.4° | 0 % | 6 % |
+  | 175 | 195k | 37.8° | 29.4° | 46.3° | 12.5 % | 28 % |
+  | 225 | 246k | **80.8°** | 32.8° | **128.9°** | 12.5 % | 72 % |
+
+  Baselines on the same resets: zero action 0.0°, random OU 0.3° (0 % success).
+- **[V] The remaining problem is the trade-off:** later iterations spin faster but lose the
+  cube more often. Survival is worth 0.5 /s against up to 1.0 /s for rotation (tested in E7).
+
+### E6: Is the positive direction blocked by goal interference? (positive-only, `runs/e6-pos-only`)
+- **[V] No.** Positive-only reaches −4.5°, 0°, −7.2° and +9.9° at iterations 25–100, no
+  faster than the positive command inside the two-goal run (E5a: +17° at 150). Positive is
+  intrinsically harder, consistent with CEM.
+
+### Gradient usefulness after training (E5a final checkpoint, `superdex.diagnostics --quick`)
+| | E1 (upstream WM) | E5a (fixed WM, trained) |
+|---|---|---|
+| corr(WM directional derivative, simulator finite difference), H = 8 | −0.08 | **+0.73** |
+| same, H = 16 | −0.12 | **+0.58** |
+| sign agreement on random directions (H = 8 / 16) | 0.52 / 0.48 | 0.66 / 0.70 |
+| step along WM gradient raises simulator return (H = 8 / 16) | 0 % / 0 % | **100 % / 88 %** (random direction: 75 % / 62 %) |
+
+- **[V] Exploitation on policy data.** Over 32 closed-loop steps, imagination predicts 61°
+  of yaw and return 0.83; the simulator gives 17° and 0.12. On policy trajectories the
+  multi-step WM error is no better than "stationary" (8 steps: 13.7 mm vs 13.1 mm).
+  This explains the late-training collapse.
+
+### E7: Is the collapse a reward-weighting problem? Is learning reproducible? (`runs/e7-*`)
+- **[V] Alive bonus 0.5 → 1.5 does not prevent loss:** 47 % lost at iteration 125, with
+  50° signed yaw.
+- **[V] Seed 1 reproduces early learning** (negative command +23° at iteration 50, +30° at
+  100) **and the late collapse** (56 % lost at 125). Note: the pretrained WM was fit on
+  seed-0 data. Evaluations between checkpoints are noisy.

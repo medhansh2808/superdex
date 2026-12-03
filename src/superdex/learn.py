@@ -42,8 +42,8 @@ class WorldCfg:
     batch: int = 2048
     horizon: int = 8
     updates_per_iter: int = 10
-    nominal_pos: float = 0.01
-    nominal_ori: float = 0.02
+    nominal_pos: float = 0.001  # task-scaled Bryson nominals (upstream: 0.01 m, 0.02 rad), E2
+    nominal_ori: float = 0.005
     nominal_joint_pos: float = 0.1
     nominal_joint_vel: float = 3.14
     nominal_cube_vel: float = 0.02  # m/s, only with displacement prediction
@@ -56,10 +56,10 @@ class ActorCfg:
     hidden: tuple[int, ...] = (2048, 1024, 512, 256)  # SuperMimic default
     critic_hidden: tuple[int, ...] = (256, 128)
     latent_dim: int = 32
-    lr: float = 2e-4
+    lr: float = 5e-4  # upstream 2e-4 assumes ~1e5 updates; E3/E5
     batch: int = 4096
     horizon: int = 32
-    updates_per_iter: int = 1
+    updates_per_iter: int = 4
     gamma: float = 0.99
     lam: float = 0.95
     grad_clip_value: float = 0.1
@@ -96,7 +96,8 @@ PRESETS = {
             "world.updates_per_iter": 4},
     # SuperMimic network sizes on the RTX 4090.
     "gpu": {"device": "cuda:0", "num_envs": 512, "collect_steps": 8, "iterations": 3000,
-            "world.batch": 2048, "actor.batch": 2048, "eval_envs": 128},
+            "world.batch": 2048, "actor.batch": 2048, "actor.horizon": 16, "eval_envs": 128,
+            "eval_every": 100},
 }
 
 
