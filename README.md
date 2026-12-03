@@ -126,3 +126,45 @@ Use `python -m superdex.diagnose /path/to/joint.pt` to compare predictions
 against measured fingertip support and geometric drop at 1, 4, 8, 16 and
 32 steps. Predicted fingertip support is a contact query at the predicted
 pose. The actor's termination signal uses the existing displacement rule.
+
+### +30° demonstration-assisted pilot
+
+This experiment uses the calibrated 50 mm cube and the original joint limits.
+The collector replays variations of a verified simulator motion and also
+collects independent and correlated-noise controls. It writes complete
+episodes, including measured terminal successors. A successful episode ends
+with a full second of quiet, supported holding within 8° of the goal.
+
+On the 4090, set up the existing SuperMimic environment and point the
+commands at your saved audit artifacts. Use a new output directory per run.
+
+```bash
+cd /home/sra/medhansh/superdex
+source /home/sra/medhansh/supermimic-official/.venv/bin/activate
+export PYTHONPATH="$PWD/src:$PWD/.upstream/supermimic/src:$PWD/.upstream/mjlab_research/src"
+root=/mnt/data1/sra/medhansh/superdex
+export WARP_CACHE_PATH="$root/cache/warp" XDG_CACHE_HOME="$root/cache" TMPDIR="$root/tmp"
+mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
+
+# Optional. Recollect using the bundled successful motion.
+python -m superdex.plus30 "$root/audits/plus30-collection-new"
+
+# Use your existing train-71.npz and its sibling heldout-113.npz.
+python -m superdex.plus30_pilot /path/to/train-71.npz "$root/audits/plus30-pilot-new"
+
+# Run only the demonstration-biased actor with an already fitted model.
+python -m superdex.plus30_pilot /path/to/train-71.npz "$root/audits/plus30-demo-new" \
+  --variant demo --world /path/to/world.pt
+```
+
+The default comparison fits one world model for 320 updates, then freezes
+it for two 180-update actor runs with the same seed. The demo variant draws
+25% of its imagined starts from supported intermediate states in successful
+episodes. Both variants optimize imagined returns through SuperMimic BPTT.
+
+The `heldout` lines show prediction error against a stationary baseline.
+The `eval` lines report the nominal turn and hold, supported arrivals, drops,
+and success on six fixed reset perturbations. The original Warp collection
+recorded 31 training successes and 37 validation successes. Those counts
+describe scripted simulator trajectories. Judge the learned actor by its
+separate Warp evaluation.
