@@ -143,6 +143,7 @@ class YawCfg:
     w_rate: float = 0.1
     w_excess: float = 1.0
     termination_softness: float = 0.1
+    direction: float = 0.0  # 0: sample +-1 per episode; +1 / -1: single fixed direction
 
 
 class YawTask:
@@ -158,10 +159,13 @@ class YawTask:
         self.max_step_reward = (cfg.w_rot + cfg.alive) * self.dt
 
     def sample_goals(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
-        sign = torch.randint(0, 2, (n, 1), generator=generator).float() * 2 - 1
-        return sign
+        if self.cfg.direction:
+            return torch.full((n, 1), float(self.cfg.direction))
+        return torch.randint(0, 2, (n, 1), generator=generator).float() * 2 - 1
 
     def eval_goals(self, n: int) -> torch.Tensor:
+        if self.cfg.direction:
+            return torch.full((n, 1), float(self.cfg.direction))
         return torch.where(torch.arange(n) % 2 == 0, 1.0, -1.0)[:, None]
 
     def terms(self, state, next_state, action, prev_action, goal) -> dict[str, torch.Tensor]:

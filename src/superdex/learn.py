@@ -207,7 +207,7 @@ class Imagination:
         self.prev_action = start["prev_action"]
         goal = start["goal"]
         if self.resample_goals:
-            goal = torch.where(torch.rand_like(goal) < 0.5, -1.0, 1.0)
+            goal = self.task.sample_goals(len(goal)).to(goal)
         self.goal = goal
         self.ctx = self.state.new_zeros((len(self.state), 0))
         return observe(self.representation, self.task, self.rep_state, self.prev_action, self.goal)
