@@ -253,7 +253,7 @@ def load(path: Path, overrides: dict | None = None):
     cfg.device = "cpu"
     env = HandCube(4, cfg.hand)
     task = make_task(cfg, env)
-    rep = make_representation(env)
+    rep = make_representation(env, cfg)
     dynamics = make_dynamics(cfg, env, rep)
     dynamics.load_state_dict(ck["dynamics"])
     actor = make_actor(cfg, rep, task)

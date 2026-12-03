@@ -10,7 +10,10 @@ import math
 from dataclasses import dataclass
 
 import torch
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 from supermimic.representations import GenCoordRepresentation
+from supermimic.utils.gencoord_helpers import decompose_rep_state
+from supermimic.utils.helpers import quat_integrate
 
 from superdex.hand import ANGVEL, NUM_JOINTS, POS, QUAT
 
@@ -53,17 +56,31 @@ def tilt(q: torch.Tensor) -> torch.Tensor:
 class HandCubeRepresentation(GenCoordRepresentation):
     """GenCoord with the cube as the free root, plus its absolute pose features.
 
-    The palm is fixed in the world, so cube xy and yaw relative to the hand
-    matter. Orientation enters as a 6D rotation (continuous) instead of a
-    quaternion, which double-covers SO(3) and flips sign under full turns.
+    Adaptations of SuperMimic's GenCoordRepresentation (all measured, see RESEARCH_LOG):
+    * The palm is fixed in the world, so cube xy and orientation relative to the
+      hand are inputs; orientation as a continuous 6D rotation, not a quaternion.
+    * ``displacement=True``: besides the velocity deltas [dv_b, dw_b, dvj], the network
+      predicts residuals [e_v, e_w, e_j] on the *average* velocity used to integrate
+      poses over the control step: pos += R(q) (v_b + c dv_b + e_v) dt, etc. With e = 0
+      this is exactly SuperMimic's semi-implicit update. At 10 contact substeps per
+      control step, endpoint velocities do not determine the displacement (oracle
+      deltas through the upstream update are barely better than "no motion").
+      Endpoint cube velocities are then supervised directly (cube_linvel/angvel).
     """
 
-    def __init__(self, default_pose: torch.Tensor, dt: float, decimation: int) -> None:
+    def __init__(self, default_pose: torch.Tensor, dt: float, decimation: int,
+                 displacement: bool = True) -> None:
         super().__init__(NUM_JOINTS, default_pose)
         self.dt = dt
         self.substep_coeff = (decimation + 1) / (2 * decimation)
+        self.displacement = displacement
         self._base_dim = self.rep_state_dim
         self.rep_state_dim += 2 + 6
+        if displacement:
+            self.prediction_dim = 2 * (6 + NUM_JOINTS)
+            self.LOSS_WEIGHT_CONFIG = {**GenCoordRepresentation.LOSS_WEIGHT_CONFIG,
+                                       "cube_linvel": "nominal_error_body_vel",
+                                       "cube_angvel": "nominal_error_body_avel"}
 
     def _extra(self, pos: torch.Tensor, quat: torch.Tensor) -> torch.Tensor:
         return torch.cat((pos[..., :2], rotation_6d(quat)), -1)
@@ -73,14 +90,37 @@ class HandCubeRepresentation(GenCoordRepresentation):
                           self._extra(full_state[..., POS], full_state[..., QUAT])), -1)
 
     def apply_prediction(self, aux_state, curr_rep_state, prediction, dt):
-        aux, rep = super().apply_prediction(aux_state, curr_rep_state[..., : self._base_dim], prediction, dt)
-        return aux, torch.cat((rep, self._extra(aux[..., :3], aux[..., 3:7])), -1)
+        if not self.displacement:
+            aux, rep = super().apply_prediction(aux_state, curr_rep_state[..., : self._base_dim], prediction, dt)
+            return aux, torch.cat((rep, self._extra(aux[..., :3], aux[..., 3:7])), -1)
+        n, c = NUM_JOINTS, self.substep_coeff
+        _, _, v_b, w_b, qj, vj = decompose_rep_state(curr_rep_state[..., : self._base_dim])
+        dv, dw, dvj = prediction[..., 0:3], prediction[..., 3:6], prediction[..., 6:6 + n]
+        e = prediction[..., 6 + n:]
+        ev, ew, ej = e[..., 0:3], e[..., 3:6], e[..., 6:6 + n]
+        pos, quat = aux_state[..., :3], aux_state[..., 3:7]
+        v_global = quat_apply(quat, v_b + dv)
+        w_global = quat_apply(quat, w_b + dw)
+        next_pos = pos + quat_apply(quat, v_b + c * dv + ev) * dt
+        next_quat = quat_integrate(quat, quat_apply(quat, w_b + c * dw + ew), dt)
+        next_qj = qj + (vj + c * dvj + ej) * dt
+        down = torch.zeros_like(v_global)
+        down[..., 2] = -1.0
+        rep = torch.cat([next_pos[..., 2:3], quat_apply_inverse(next_quat, down),
+                         quat_apply_inverse(next_quat, v_global), quat_apply_inverse(next_quat, w_global),
+                         next_qj, vj + dvj, self._extra(next_pos, next_quat)], -1)
+        return torch.cat([next_pos, next_quat], -1), rep
 
     def reconstruct_full_state(self, aux_state, rep_state):
         return super().reconstruct_full_state(aux_state, rep_state[..., : self._base_dim])
 
     def loss_blocks(self, rep_state, aux_state):
-        return super().loss_blocks(rep_state[..., : self._base_dim], aux_state)
+        blocks = super().loss_blocks(rep_state[..., : self._base_dim], aux_state)
+        if self.displacement:
+            _, _, v_b, w_b, _, _ = decompose_rep_state(rep_state[..., : self._base_dim])
+            blocks["cube_linvel"] = v_b
+            blocks["cube_angvel"] = w_b
+        return blocks
 
 
 # ----------------------------------------------------------------------- tasks

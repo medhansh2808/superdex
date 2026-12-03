@@ -46,6 +46,9 @@ class WorldCfg:
     nominal_ori: float = 0.02
     nominal_joint_pos: float = 0.1
     nominal_joint_vel: float = 3.14
+    nominal_cube_vel: float = 0.02  # m/s, only with displacement prediction
+    nominal_cube_avel: float = 0.5  # rad/s, only with displacement prediction
+    displacement: bool = True  # predict average-velocity residuals for the pose update
 
 
 @dataclass
@@ -78,6 +81,8 @@ class Config:
     eval_every: int = 25
     eval_envs: int = 64
     train_actor: bool = True
+    world_init: str = ""  # load dynamics weights (and normalizers) from a checkpoint
+    pretrain_world: int = 0  # WM updates on warmup data before the actor starts
     hand: HandCfg = field(default_factory=HandCfg)
     task: YawCfg = field(default_factory=YawCfg)
     world: WorldCfg = field(default_factory=WorldCfg)
@@ -140,9 +145,18 @@ def make_task(cfg: Config, env: HandCube) -> YawTask:
     return YawTask(cfg.task, env)
 
 
-def make_representation(env: HandCube) -> HandCubeRepresentation:
+def make_representation(env: HandCube, cfg: Config | None = None) -> HandCubeRepresentation:
     return HandCubeRepresentation(torch.as_tensor(env.default_pose, dtype=torch.float32),
-                                  env.dt, env.cfg.decimation)
+                                  env.dt, env.cfg.decimation,
+                                  displacement=True if cfg is None else cfg.world.displacement)
+
+
+def world_learner_cfg(w: WorldCfg, num_batches: int) -> WorldModelLearnerCfg:
+    return WorldModelLearnerCfg(
+        lr=w.lr, num_batches=num_batches, batch_size=w.batch, horizon=w.horizon,
+        nominal_error_root_pose_pos=w.nominal_pos, nominal_error_root_pose_ori=w.nominal_ori,
+        nominal_error_joint_pos=w.nominal_joint_pos, nominal_error_joint_vel=w.nominal_joint_vel,
+        nominal_error_body_vel=w.nominal_cube_vel, nominal_error_body_avel=w.nominal_cube_avel)
 
 
 def make_dynamics(cfg: Config, env: HandCube, rep) -> Dynamics:
@@ -355,7 +369,7 @@ def save_checkpoint(path: Path, cfg: Config, it: int, actor, critic, dynamics) -
 def build(cfg: Config):
     env = HandCube(cfg.num_envs, cfg.hand, seed=cfg.seed)
     task = make_task(cfg, env)
-    rep = make_representation(env).to(cfg.device)
+    rep = make_representation(env, cfg).to(cfg.device)
     return env, task, rep
 
 
@@ -377,11 +391,7 @@ def train(cfg: Config, out: Path | None) -> dict:
     actor = make_actor(cfg, rep, task)
     critic = make_critic(cfg, rep, task)
     w = cfg.world
-    wm_learner = WorldModelLearner(dynamics, rep, WorldModelLearnerCfg(
-        lr=w.lr, num_batches=w.updates_per_iter, batch_size=w.batch, horizon=w.horizon,
-        nominal_error_root_pose_pos=w.nominal_pos, nominal_error_root_pose_ori=w.nominal_ori,
-        nominal_error_joint_pos=w.nominal_joint_pos, nominal_error_joint_vel=w.nominal_joint_vel,
-    ), device=cfg.device)
+    wm_learner = WorldModelLearner(dynamics, rep, world_learner_cfg(w, w.updates_per_iter), device=cfg.device)
     a = cfg.actor
     imagination = Imagination(dynamics, rep, task, a.resample_goals)
     pi_learner = ActorCriticPolicyLearner(actor, critic, imagination, ActorCriticPolicyLearnerCfg(
@@ -396,14 +406,23 @@ def train(cfg: Config, out: Path | None) -> dict:
     log("eval", iteration=0, env_steps=0, **baseline)
 
     states, actions, _, _ = collector.collect(cfg.warmup_steps, replay, None, cfg.noise_std)
-    wm_learner.update_normalization(states.to(cfg.device), actions.to(cfg.device))
+    if cfg.world_init:
+        dynamics.load_state_dict(torch.load(cfg.world_init, map_location=cfg.device)["dynamics"])
+    else:
+        wm_learner.update_normalization(states.to(cfg.device), actions.to(cfg.device))
+    for u in range(cfg.pretrain_world):
+        st = wm_learner.update(world_batches(replay, w.horizon, w.batch, 1, cfg.device))
+        if (u + 1) % 500 == 0:
+            log("pretrain_world", update=u + 1, **{k: v.item() for k, v in st.items()})
     env_steps = cfg.warmup_steps * cfg.num_envs
     obs_log = []
     t0 = time.time()
     result = baseline
     for it in range(1, cfg.iterations + 1):
-        stats = {k: v.item() for k, v in wm_learner.update(
-            world_batches(replay, w.horizon, w.batch, w.updates_per_iter, cfg.device)).items()}
+        stats = {}
+        if w.updates_per_iter > 0:
+            stats = {k: v.item() for k, v in wm_learner.update(
+                world_batches(replay, w.horizon, w.batch, w.updates_per_iter, cfg.device)).items()}
         if cfg.train_actor:
             # SuperMimic refreshes actor normalizers from collected observations.
             if obs_log:
@@ -418,7 +437,8 @@ def train(cfg: Config, out: Path | None) -> dict:
                 stats |= {k: v.item() for k, v in pi_learner.update([start]).items()}
         states, actions, rewards, obs_log = collector.collect(
             cfg.collect_steps, replay, actor if cfg.train_actor else None, cfg.noise_std)
-        wm_learner.update_normalization(states.to(cfg.device), actions.to(cfg.device))
+        if w.updates_per_iter > 0:
+            wm_learner.update_normalization(states.to(cfg.device), actions.to(cfg.device))
         env_steps += cfg.collect_steps * cfg.num_envs
         if it % 10 == 0 or it == 1:
             log("train", iteration=it, env_steps=env_steps, wall_s=time.time() - t0,

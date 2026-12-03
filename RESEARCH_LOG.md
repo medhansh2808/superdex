@@ -59,4 +59,37 @@ expected impact on learning:
 
 ## 2. Experiments
 
-(in progress)
+### E1: Does unchanged SuperMimic learn palm-up yaw? (`runs/e1-base`, CPU preset)
+Upstream WM loss and representation, 128 worlds, 1 actor update per iteration, H = 16.
+- **[V] No real improvement through 150 iterations:** signed yaw is 0.003° at iterations
+  0, 50, 100 and 150. Actions stay tiny (mean |a| = 0.07) because at SuperMimic's
+  lr = 2e-4 with elementwise gradient clipping, 100–150 updates barely move the actor.
+- **[V] Diagnostics at iteration 100:** 1-step cube position error is 2.6 mm, versus
+  0.12 mm for a "nothing moves" predictor. 8-step yaw R² is 0.11. WM directional
+  derivatives vs simulator finite differences: correlation −0.08 (H = 8) and −0.12
+  (H = 16), sign agreement 50 % (chance). **The WM gradient carried no information.**
+
+### E2: Why is the WM inaccurate? (`runs/wm-*`, offline, fixed random-policy replay, 64k transitions)
+- **[V] The integration assumption fails (oracle test).** Feeding the *true* velocity
+  deltas through SuperMimic's semi-implicit GenCoord update gives a 0.15 mm 1-step
+  position error, against 0.23 mm for "stationary" (joints 0.02 rad). With 10 contact
+  substeps per 20 ms control step, endpoint velocities do not determine displacement, so
+  no network can do much better than "no motion" through the upstream update.
+- **Fix:** predict a residual on the average velocity used for the pose update. It is
+  exactly upstream when the residual is zero (verified bit-exact), and has zero oracle
+  error. Endpoint cube velocities get their own loss blocks.
+- **[V] Bryson nominals were scaled for a humanoid.** Upstream uses 1 cm / 0.02 rad; cube
+  motion is sub-mm per step. Task-scaled values are 1 mm / 0.005 rad.
+  1-step position error after 1000 updates (stationary = 0.12 mm):
+
+  | nominals \ update | upstream GenCoord | + displacement residual |
+  |---|---|---|
+  | upstream (1 cm, 0.02 rad) | 4.59 mm | 1.15 mm |
+  | task-scaled (1 mm, 0.005 rad) | 1.41 mm | **0.74 mm** |
+
+  At 3000 updates: displacement + scaled reaches 0.40 mm (still not below stationary at
+  one step); 8-step yaw R² is about 0.2. Gradient correlation with simulator finite
+  differences is now positive (+0.2 to +0.4 at H = 8/16), but noisy with 8 starts.
+- **[V] Joint servo:** a 0.2 rad target step reaches 8.7 rad/s within 6 ms and settles in
+  about 50 ms. It is deterministic but steep within one control step; joint velocity is
+  the largest residual loss term.
