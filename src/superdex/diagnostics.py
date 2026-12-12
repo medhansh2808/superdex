@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from superdex.hand import NUM_JOINTS, HandCube
-from superdex.learn import (Config, Imagination, Policy, apply_overrides, make_actor, make_dynamics,
+from superdex.learn import (config_from, Imagination, Policy, apply_overrides, make_actor, make_dynamics,
                             make_representation, make_task)
 from superdex.tasks import quat_conj, quat_mul, yaw_delta
 
@@ -42,7 +42,7 @@ def record(env: HandCube, policy, task, steps: int, seed: int):
     prev = torch.zeros(env.num_envs, NUM_JOINTS)
     states, actions, alive = [state], [], [torch.ones(env.num_envs, dtype=torch.bool)]
     for _ in range(steps):
-        a = policy(state, prev, goal)
+        a = task.command(policy(state, prev, goal), prev)
         state = env.step(a)
         states.append(state)
         actions.append(a)
@@ -80,7 +80,13 @@ def accuracy(dynamics, rep, states, actions, alive, horizons=(1, 2, 4, 8, 16, 32
         if k not in horizons:
             continue
         m = ok[:, k]
+        if not m.any():
+            out[k] = {"n": 0}
+            continue
         ry, py = real_yaw[m], pred_yaw[m]
+        moving = ry.abs() >= math.radians(2)
+        corr = (torch.corrcoef(torch.stack((py, ry)))[0, 1].item()
+                if len(py) > 1 and py.std() > 0 and ry.std() > 0 else None)
         ss = (ry - ry.mean()).square().sum().clamp_min(1e-12)
         out[k] = {
             "pos_mm": 1000 * (p[m, :3] - y[m, :3]).norm(dim=-1).mean().item(),
@@ -89,9 +95,12 @@ def accuracy(dynamics, rep, states, actions, alive, horizons=(1, 2, 4, 8, 16, 32
             "ori_deg_stationary": torch.rad2deg(angle(truth[m, 0, 3:7], y[m, 3:7])).mean().item(),
             "joint_rmse": (p[m, 7:23] - y[m, 7:23]).square().mean().sqrt().item(),
             "yaw_abs_err_deg": torch.rad2deg((py - ry).abs()).mean().item(),
-            "yaw_real_std_deg": torch.rad2deg(ry.std()).item(),
+            "yaw_real_std_deg": torch.rad2deg(ry.std(unbiased=False)).item(),
             "yaw_r2": (1 - (py - ry).square().sum() / ss).item(),
-            "yaw_corr": torch.corrcoef(torch.stack((py, ry)))[0, 1].item(),
+            "yaw_corr": corr,
+            "moving_n": int(moving.sum()),
+            "moving_yaw_mae": (py-ry)[moving].abs().rad2deg().mean().item() if moving.any() else None,
+            "moving_stationary_mae": ry[moving].abs().rad2deg().mean().item() if moving.any() else None,
             "n": int(m.sum()),
         }
     return out
@@ -104,11 +113,12 @@ def sim_returns(env: HandCube, task, snapshots, A, goal, prev0):
     ret = torch.zeros(len(A))
     alive = torch.ones(len(A))
     for k in range(A.shape[1]):
-        nxt = env.step(A[:, k])
-        r, done = task.reward(state, nxt, A[:, k], prev, goal, imagined=False)
+        applied = task.command(A[:, k], prev)
+        nxt = env.step(applied)
+        r, done = task.reward(state, nxt, applied, prev, goal, imagined=False)
         ret += alive * r
         alive *= 1 - done
-        state, prev = nxt, A[:, k]
+        state, prev = nxt, applied
     return ret
 
 
@@ -140,6 +150,7 @@ def gradients(cfg, dynamics, rep, actor, horizon=16, starts=16, directions=16, e
     gen = torch.Generator().manual_seed(seed)
     for _ in range(int(rng.integers(20, 60))):
         a = policy(state, prev, goal) + 0.3 * torch.randn(starts, NUM_JOINTS, generator=gen)
+        a = task.command(a, prev)
         state = probe.step(a)
         prev = a
     snaps = probe.get_physics()
@@ -162,7 +173,7 @@ def gradients(cfg, dynamics, rep, actor, horizon=16, starts=16, directions=16, e
     # Random unit directions (per start), plus the normalized WM gradient itself.
     D = torch.randn(starts, directions, horizon, NUM_JOINTS, generator=gen)
     D[:, 0] = g
-    D = D / D.flatten(2).norm(dim=-1)[..., None, None]
+    D = D / D.flatten(2).norm(dim=-1).clamp_min(1e-12)[..., None, None]
     seqs = [A0]
     for k in range(directions):
         seqs += [A0 + eps * D[:, k], A0 - eps * D[:, k]]
@@ -217,18 +228,18 @@ def imagined_vs_real(cfg, dynamics, rep, actor, horizon=32, n=64, seed=11):
         a = actor(obs).float()
         obs, r, p = imagination.step(a)
         ret_wm += (surv * r.cpu())
-        yaw_wm += yaw_delta(s_prev[:, 3:7], imagination.state[:, 3:7]).cpu() * goal[:, 0]
-        s_prev = imagination.state
         surv *= 1 - p.cpu()
+        yaw_wm += surv * yaw_delta(s_prev[:, 3:7], imagination.state[:, 3:7]).cpu() * goal[:, 0]
+        s_prev = imagination.state
     policy = Policy("actor", actor, rep, task, cfg.device)
     ret_sim, alive, yaw_sim = torch.zeros(n), torch.ones(n), torch.zeros(n)
     for _ in range(horizon):
-        a = policy(state, prev, goal)
+        a = task.command(policy(state, prev, goal), prev)
         nxt = env.step(a)
         r, d = task.reward(state, nxt, a, prev, goal, imagined=False)
         ret_sim += alive * r
-        yaw_sim += alive * yaw_delta(state[:, 3:7], nxt[:, 3:7]) * goal[:, 0]
         alive *= 1 - d
+        yaw_sim += alive * yaw_delta(state[:, 3:7], nxt[:, 3:7]) * goal[:, 0]
         state, prev = nxt, a
     env.close()
     return {"horizon": horizon, "return_wm": ret_wm.mean().item(), "return_sim": ret_sim.mean().item(),
@@ -237,22 +248,13 @@ def imagined_vs_real(cfg, dynamics, rep, actor, horizon=32, n=64, seed=11):
             "yaw_corr": torch.corrcoef(torch.stack((yaw_wm, yaw_sim)))[0, 1].item(),
             **{f"{k}_signed_yaw_deg_{src}": torch.rad2deg(y[sel]).mean().item()
                for k, sel in (("pos", goal[:, 0] > 0), ("neg", goal[:, 0] < 0))
-               for src, y in (("wm", yaw_wm), ("sim", yaw_sim))}}
+               for src, y in (("wm", yaw_wm), ("sim", yaw_sim)) if sel.any()}}
 
 
 def load(path: Path, overrides: dict | None = None):
-    ck = torch.load(path, map_location="cpu", weights_only=False)
-    cfg = Config()
-    flat = {}
-
-    def walk(d, prefix=""):
-        for k, v in d.items():
-            if isinstance(v, dict):
-                walk(v, prefix + k + ".")
-            else:
-                flat[prefix + k] = tuple(v) if isinstance(v, list) else v
-    walk(ck["config"])
-    apply_overrides(cfg, flat | (overrides or {}))
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    cfg = config_from(ck["config"])
+    apply_overrides(cfg, overrides or {})
     cfg.device = "cpu"
     env = HandCube(4, cfg.hand)
     task = make_task(cfg, env)

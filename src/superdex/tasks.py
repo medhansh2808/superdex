@@ -142,6 +142,8 @@ class YawCfg:
     w_act: float = 0.02
     w_rate: float = 1.0  # E5: 0.1 lets high-frequency chatter lose the cube
     w_excess: float = 1.0
+    max_action_change: float = 0.0  # optional normalized target slew limit per tick
+    w_drop: float = 0.5  # one-time loss cost, in return units
     termination_softness: float = 0.1
     direction: float = 0.0  # 0: sample +-1 per episode; +1 / -1: single fixed direction
 
@@ -157,11 +159,22 @@ class YawTask:
         self.lost_xy = env.cfg.lost_xy
         self.lost_drop = env.cfg.lost_drop
         self.max_step_reward = (cfg.w_rot + cfg.alive) * self.dt
+        self.low, self.high = env.action_bounds(self.centre.device)
 
     def to(self, device) -> "YawTask":
         """Keep constants on the learner device (CUDA-graph capture forbids host copies)."""
         self.centre = self.centre.to(device)
+        self.low, self.high = self.low.to(device), self.high.to(device)
         return self
+
+    def bound_action(self, action):
+        return action.clamp(self.low, self.high)
+
+    def command(self, action, prev):
+        limit = self.cfg.max_action_change
+        if limit > 0:
+            action = prev + limit * torch.tanh((action - prev) / limit)
+        return self.bound_action(action)
 
     def lost_error(self, state: torch.Tensor) -> torch.Tensor:
         """>1 means the cube left the hand; same rule as HandCube.lost_error."""
@@ -171,13 +184,13 @@ class YawTask:
 
     def sample_goals(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
         if self.cfg.direction:
-            return torch.full((n, 1), float(self.cfg.direction))
-        return torch.randint(0, 2, (n, 1), generator=generator).float() * 2 - 1
+            return self.centre.new_full((n, 1), float(self.cfg.direction))
+        return torch.randint(0, 2, (n, 1), generator=generator, device=self.centre.device).float() * 2 - 1
 
     def eval_goals(self, n: int) -> torch.Tensor:
         if self.cfg.direction:
-            return torch.full((n, 1), float(self.cfg.direction))
-        return torch.where(torch.arange(n) % 2 == 0, 1.0, -1.0)[:, None]
+            return self.centre.new_full((n, 1), float(self.cfg.direction))
+        return torch.where(torch.arange(n, device=self.centre.device) % 2 == 0, 1.0, -1.0)[:, None]
 
     def terms(self, state, next_state, action, prev_action, goal) -> dict[str, torch.Tensor]:
         c = self.cfg
@@ -206,18 +219,18 @@ class YawTask:
             done = torch.sigmoid((t["lost"] - 1) / self.cfg.termination_softness)
         else:
             done = (t["lost"] > 1).float()
-        return self.dt * per_second, done
+        return self.dt * (per_second - t["rotation"] * done) - self.cfg.w_drop * done, done
 
 
 def check_reward(task: YawTask, rest_state: torch.Tensor) -> None:
     """Reward prefers commanded rotation, and real and soft terminations agree."""
     s = rest_state[None].repeat(2, 1)
-    goal = torch.tensor([[1.0], [-1.0]])
+    goal = s.new_tensor([[1.0], [-1.0]])
     turned = s.clone()
     half = math.radians(1.0) / 2
-    rot = torch.tensor([math.cos(half), 0, 0, math.sin(half)])
+    rot = s.new_tensor([math.cos(half), 0, 0, math.sin(half)])
     turned[:, QUAT] = quat_mul(rot.expand(2, 4), s[:, QUAT])
-    a = torch.zeros(2, NUM_JOINTS)
+    a = s.new_zeros(2, NUM_JOINTS)
     r, _ = task.reward(s, turned, a, a, goal, imagined=False)
     assert r[0] > r[1], "positive command must prefer counter-clockwise yaw"
     assert abs(yaw_delta(s[:, QUAT], turned[:, QUAT])[0].item() - math.radians(1.0)) < 1e-4

@@ -1,11 +1,10 @@
-"""Palm-up LEAP Hand with a free cube, simulated in native MuJoCo on CPU threads.
+"""Palm-up LEAP Hand with a free cube, simulated in native MuJoCo or MuJoCo Warp.
 
 State layout (SuperMimic GenCoord "full state", world frame velocities):
   [cube_pos(3), cube_quat_wxyz(4), qj(16), cube_linvel(3), cube_angvel(3), vj(16)]
 
-Actions are raw policy outputs a; the simulator applies joint position targets
-``default_pose + action_scale * a`` (MuJoCo clamps them to each ctrlrange). No
-clamp is applied to ``a`` on the learning path, matching SuperMimic.
+Actions are joint-position offsets normalized by the action scale. The same
+actuator-compatible bounds apply in both the simulator and imagination.
 """
 
 from __future__ import annotations
@@ -147,10 +146,25 @@ class HandCube:
                 self._ctrl[i, self._act] = self.default_pose
                 mujoco.mj_forward(m, d)
             self._run(150)
-            bank += [np.concatenate([d.qpos, d.qvel]) for d in self.data]
-        return np.stack(bank[: cfg.reset_bank])
+            bank += [np.concatenate([d.qpos, d.qvel]) for i, d in enumerate(self.data)
+                     if np.isfinite(self._state[i]).all()
+                     and np.linalg.norm(self._state[i, :2] - self.centre[:2].numpy()) < cfg.lost_xy
+                     and self._state[i, 2] > float(self.centre[2]) - cfg.lost_drop]
+        if not bank:
+            raise RuntimeError("No valid settled cube resets")
+        return np.stack(bank[:cfg.reset_bank])
 
     # --------------------------------------------------------------- interface
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cpu")
+
+    def action_bounds(self, device=None) -> tuple[torch.Tensor, torch.Tensor]:
+        low = (self.ctrl_low - self.default_pose) / self.cfg.action_scale
+        high = (self.ctrl_high - self.default_pose) / self.cfg.action_scale
+        return (torch.as_tensor(low, dtype=torch.float32, device=device).clamp_min(-3),
+                torch.as_tensor(high, dtype=torch.float32, device=device).clamp_max(3))
+
     def state(self) -> torch.Tensor:
         return torch.as_tensor(self._state, dtype=torch.float32).clone()
 
@@ -184,7 +198,7 @@ class HandCube:
 
     def set_physics(self, snapshots) -> torch.Tensor:
         spec = mujoco.mjtState.mjSTATE_INTEGRATION
-        for i, (d, s) in enumerate(zip(self.data, snapshots)):
+        for i, (d, s) in enumerate(zip(self.data, snapshots, strict=True)):
             mujoco.mj_setState(self.model, d, s, spec)
             mujoco.mj_forward(self.model, d)
             self._state[i] = self._read(d)
@@ -193,7 +207,7 @@ class HandCube:
 
     def targets(self, action: torch.Tensor) -> np.ndarray:
         a = action.detach().cpu().double().numpy().clip(-3, 3)
-        return self.default_pose + self.cfg.action_scale * a
+        return np.clip(self.default_pose + self.cfg.action_scale * a, self.ctrl_low, self.ctrl_high)
 
     def step(self, action: torch.Tensor) -> torch.Tensor:
         self._ctrl[:, self._act] = self.targets(action)
@@ -218,3 +232,88 @@ class HandCube:
 
     def close(self) -> None:
         self._pool.shutdown()
+
+
+class WarpHandCube(HandCube):
+    """The same model and reset distribution, with simulator tensors on Warp."""
+
+    _integration_fields = ("time", "qpos", "qvel", "qacc_warmstart", "ctrl")
+
+    def __init__(self, num_envs, cfg, seed=0, *, device="cuda:0"):
+        from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
+        from mjlab.utils.lab_api.math import quat_apply
+
+        # The reset bank is computed once with native MuJoCo, independently of
+        # accelerator or batch size. Nothing in the main loop steps CPU worlds.
+        super().__init__(min(cfg.reset_bank, 64), cfg, seed)
+        self.close_native()
+        self.num_envs = num_envs
+        self._device = torch.device(device)
+        self._quat_apply = quat_apply
+        self._act, self._jq, self._jv = (torch.as_tensor(i, device=self.device)
+                                          for i in (self._act, self._jq, self._jv))
+        opt = self.model.opt
+        sim_cfg = SimulationCfg(mujoco=MujocoCfg(
+            timestep=opt.timestep, integrator="implicitfast", cone="elliptic",
+            impratio=opt.impratio, iterations=opt.iterations, tolerance=opt.tolerance,
+            ls_iterations=opt.ls_iterations, ls_tolerance=opt.ls_tolerance, ccd_iterations=opt.ccd_iterations,
+        ))
+        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.model, device=device)
+        self._qpos, self._qvel, self._control = (getattr(self.sim.data, field)[:]
+                                                  for field in ("qpos", "qvel", "ctrl"))
+        self._reset_bank = torch.as_tensor(self._bank, dtype=self._qpos.dtype, device=self.device)
+        self._default_ctrl = self._control.new_tensor(self.default_pose)
+        self._low, self._high = self.action_bounds(self.device)
+        self.centre = self.centre.to(self.device)
+        self.rest_state = self.rest_state.to(self.device)
+
+    @property
+    def device(self):
+        return self._device
+
+    def close_native(self):
+        super().close()
+        self.data.clear()
+
+    def state(self):
+        pose = self._qpos[:, self._cq:self._cq + 7]
+        speed = self._qvel[:, self._cv:self._cv + 6]
+        return torch.cat((pose, self._qpos[:, self._jq], speed[:, :3],
+                          self._quat_apply(pose[:, 3:7], speed[:, 3:]), self._qvel[:, self._jv]), dim=-1)
+
+    def reset(self, ids=None, rng=None):
+        if ids is not None:
+            ids = torch.as_tensor(ids, device=self.device, dtype=torch.long).reshape(-1)
+        self.sim.reset(ids)
+        count = self.num_envs if ids is None else len(ids)
+        rows = (rng or self.rng).integers(len(self._reset_bank), size=count)
+        fresh = self._reset_bank[torch.as_tensor(rows, device=self.device)]
+        slots = slice(None) if ids is None else ids
+        self._qpos[slots] = fresh[:, :self.model.nq]
+        self._qvel[slots] = fresh[:, self.model.nq:]
+        self._control[slots] = 0
+        self._control[slots, :] = self._control[slots].index_copy(
+            1, self._act, self._default_ctrl.expand(count, -1))
+        self.sim.forward()
+        return self.state()
+
+    def step(self, action):
+        applied = action.clamp(self._low, self._high)
+        self._control[:, self._act] = self._default_ctrl + self.cfg.action_scale * applied
+        for _ in range(self.cfg.decimation):
+            self.sim.step()
+        return self.state()
+
+    def get_physics(self):
+        return {name: getattr(self.sim.data, name)[:].clone() for name in self._integration_fields}
+
+    def set_physics(self, snapshot):
+        for name in self._integration_fields:
+            getattr(self.sim.data, name)[:].copy_(snapshot[name])
+        self.sim.forward()
+        # Forward computes forces; restore the solver warmstart for the next step.
+        self.sim.data.qacc_warmstart[:].copy_(snapshot["qacc_warmstart"])
+        return self.state()
+
+    def close(self):
+        pass

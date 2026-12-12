@@ -43,8 +43,8 @@ def rollout(env: HandCube, theta: np.ndarray, reps: int, seed: int, steps: int, 
         ramp = min(1.0, t / 0.3)
         a = b * ramp + ramp * amp * np.sin(2 * np.pi * freq[:, None] * t + phase)
         nxt = env.step(torch.as_tensor(a, dtype=torch.float32))
-        yaw += torch.where(alive, yaw_delta(state[:, 3:7], nxt[:, 3:7]), 0.0)
         alive &= env.lost_error(nxt) <= 1
+        yaw += torch.where(alive, yaw_delta(state[:, 3:7], nxt[:, 3:7]), 0.0)
         state = nxt
     yaw = torch.rad2deg(yaw * direction).view(n, reps)
     alive = alive.view(n, reps)

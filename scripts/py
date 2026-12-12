@@ -3,7 +3,8 @@
 # SUPERMIMIC_ROOT points at a checkout containing .upstream/{supermimic,mjlab_research}.
 here="$(cd "$(dirname "$0")/.." && pwd)"
 root="${SUPERMIMIC_ROOT:-$here}"
-[[ -d "$root/.upstream/supermimic" ]] || root="$here/../superdex"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}" PYTHONDONTWRITEBYTECODE=1
+export WARP_CACHE_PATH="${WARP_CACHE_PATH:-$here/runs/cache/warp}"
 export PYTHONPATH="$here/src:$root/.upstream/supermimic/src:$root/.upstream/mjlab_research/src${PYTHONPATH:+:$PYTHONPATH}"
 export MUJOCO_GL="${MUJOCO_GL:-egl}"
 exec "${SUPERDEX_PYTHON:-$root/.upstream/supermimic/.venv/bin/python}" "$@"
