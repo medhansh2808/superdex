@@ -170,3 +170,42 @@ Same as E3, but the WM keeps training on replay that now includes policy data.
 - **[V] Seed 1 reproduces early learning** (negative command +23° at iteration 50, +30° at
   100) **and the late collapse** (56 % lost at 125). Note: the pretrained WM was fit on
   seed-0 data. Evaluations between checkpoints are noisy.
+
+## December 12 recovery, implementation 199d42b
+
+The historical entries above use earlier reward and drop accounting. The previous GPU launcher left simulation and replay on CPU. The simulator clipped targets outside the actuator ranges while imagination and the stored actions could disagree. Warmup and online updates also used different batch counts with one fixed-size CUDA graph input. These are defects or deployment risks. Their individual contribution to failed policies is unknown. The new code shares action bounds, excludes terminal spin, charges loss, samples actual contiguous transitions including the final successor, and calls the learner with one batch each time.
+
+### Matched dynamics experiment
+
+The question was whether better integration and scales improve prediction for identical actions and starts. The initial displacement implementation regressed eight-step joint RMSE from roughly 0.18 to 0.34 rad. On native OU rollouts, least squares on target error and current joint velocity gave endpoint coefficients 23.27 and 0.037, interval mean 34.06 and 0.243. The residual model uses rounded values and body velocity scales. An angular residual scale of 0.25 reduced eight-step yaw error on development data versus 0.7. Increasing angular persistence to 0.85 helped some moving windows but increased overall orientation error, so keep 0.5.
+
+Run `scripts/py scripts/compare_main.py`. The reference is b50159a's representation and plus30 pilot loss. Both models use the same palm-up input, 256×3 hidden network, training replay (32×192), 320 updates of 128 four-step windows and seeds 42 and 43. Evaluation uses separate native trajectories from reset seed 205 and OU seed 206. These numbers compare models, not whole policies or the original sideways scene. Windows containing drops are excluded. This split also informed the persistence check, so reserve new episodes for future confirmation.
+
+| Horizon | Position mm main → v2 | Orientation ° | Yaw MAE ° | Joint RMSE rad |
+|---|---|---|---|---|
+| 1 | 2.77 → 0.39 | 0.57 → 0.53 | 0.23 → 0.21 | 0.069 → 0.020 |
+| 4 | 7.15 → 1.47 | 2.83 → 2.05 | 1.40 → 0.98 | 0.156 → 0.025 |
+| 8 | 10.30 → 2.70 | 4.82 → 3.50 | 2.74 → 1.95 | 0.177 → 0.028 |
+
+At H8 the stationary predictor was stronger on aggregate position and orientation (1.79 mm, 2.60°). Only 56 of 487 valid windows had at least 2° yaw. There v2 MAE was 9.69°, main 9.57°, stationary 11.05°. Aggregate improvements do not establish improved moving-contact prediction.
+
+### Bounded CPU control pilots
+
+Seed 0, 34,720 training transitions each. Reproduce from a new output directory with the following command. Replace gamma with 0.99 for the original arm or append task.max_action_change=0.25 for the slew arm.
+
+```bash
+scripts/py -m superdex.learn --preset cpu --out "$(mktemp -d runs/pilot-XXXXXXXX)" --set iterations=120 num_envs=32 eval_envs=16 hand.reset_bank=128 hand.threads=4 actor.horizon=8 actor.gamma=0.94 actor.batch=128 actor.updates_per_iter=2 actor.hidden=256,128 world.hidden=256,256,256 world.batch=128 pretrain_world=320 eval_every=20
+```
+
+| Final validation | Mean directed yaw | Surviving ≥90° | Drops | Return |
+|---|---:|---:|---:|---:|
+| Initial policy | 0.002° | 0/16 | 0 | 2.35 |
+| Gamma .99 | 0.52° | 0/16 | 0 | 1.74 |
+| Gamma .94 | 29.46° | 2/16 | 0 | 1.33 |
+| Gamma .94 with smooth slew bound | 8.19° | 0/16 | 0 | 1.45 |
+
+The .99 pilot had H8 gradient sign agreement of 57% on random directions. A 0.1 step along the model gradient improved measured return on 8/8 probes, but direct action penalties also contribute. H32 closed-loop yaw was +4.33° imagined and −0.25° measured. Shorter credit assignment was tested to reduce dependence on a poorly calibrated bootstrap. On 64 fresh resets at seed 202612 the .94 actor produced 5/64 surviving 90° turns, all negative, 4 drops, no full turns, median −0.27°, positive-command mean −20.06° and negative-command mean +51.71°. Eight-step imagined return 0.145 exceeded measured 0.036. Slew limiting reduced the validation gap but also suppressed progress. Keep it optional. Gamma .94 is a provisional rotation baseline. Returns remain below the initial hold and model exploitation remains a live concern.
+
+### Verification
+
+Locked upstream setup with cached wheels and NVIDIA Warp download, native CPU smoke, eight tests including Warp on CPU, checkpoint restart and transfer, and two rendered 250-frame 640×480 H.264 videos passed locally. The small-batch fit failed the initial 80-update reduction threshold (8.97 to 6.87). At 400 updates the loss reached 3.12. Uninterrupted and resumed CPU weights and replay agreed exactly. No local CUDA device was available. The GPU preset increases pretraining to 1,200 updates to test a larger model against the historical E2 fit curve. Its cost, convergence, CUDA capture and device parity remain unverified.
