@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-upstream="$root/.upstream"
+upstream="${SUPERMIMIC_ROOT:-$root}/.upstream"
 mkdir -p -- "$upstream"
 
 checkout_pinned() (
@@ -31,5 +31,6 @@ checkout_pinned() (
 checkout_pinned supermimic 698ea39bc901d8fe733b3c8621df3199d241f7e4
 checkout_pinned mjlab_research 6ea3e574b08605b79a290a6d464a812a26acd6fd
 
+[[ ${SUPERDEX_SOURCES_ONLY:-0} == 1 ]] && exit 0
 # SuperMimic's lockfile resolves mjlab_research as a sibling checkout.
 uv sync --project "$upstream/supermimic" --locked --no-dev --python "$(cat "$root/.python-version")"
