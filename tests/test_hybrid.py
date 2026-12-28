@@ -4,6 +4,8 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mujoco
 import numpy as np
@@ -24,6 +26,30 @@ from superdex.hybrid.scene import Native, Tips, WarpControl, witness
 from superdex.hybrid.train import load, restore, update, verify_bptt, weights
 from superdex.manipulation import ACTION_SCALE, heading_step, orientation_error
 from superdex.tasks import rotation_6d
+
+
+class BackendSelection(unittest.TestCase):
+    def test_cuda_policy_never_enters_capture_after_warmup(self):
+        # Exercise CUDA routing without requiring hardware or invoking a CUDA kernel.
+        c = Control.__new__(Control)
+        c.cfg = Settings(device="cuda:0", variant="E", eager=False)
+        c.actor = Mock()
+        c.policy = SimpleNamespace(
+            _captured_update=Mock(side_effect=AssertionError),
+            _update_from=Mock(),
+            _rollout_actor=Mock(),
+        )
+        capture = Mock()
+        c.world = SimpleNamespace(_captured_update=capture, _update_from=Mock())
+        c._configure_updates()
+        for i in range(6):
+            c.policy._captured_update(i)
+        self.assertEqual(c.policy._update_from.call_count, 6)
+        self.assertIs(c.policy._rollout_actor, c.actor)
+        self.assertIs(c.world._captured_update, capture)
+        c.cfg.eager = True
+        c._configure_updates()
+        self.assertIs(c.world._captured_update, c.world._update_from)
 
 
 class Hybrid(unittest.TestCase):

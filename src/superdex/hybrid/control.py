@@ -111,9 +111,16 @@ class Control:
             + self.policy.actor_optimizers
             + self.policy.critic_optimizers
         )
-        if cfg.eager or cfg.variant != "E" or cfg.device == "cpu":
-            for learner in (self.world, self.policy):
-                learner._captured_update = learner._update_from
+        self._configure_updates()
+
+    def _configure_updates(self):
+        # Hybrid BPTT backward can synchronize a CUDA stream. Keep the official
+        # update math and module freezing, but never capture the policy step
+        # (including any nested graph from the compiled rollout actor).
+        self.policy._captured_update = self.policy._update_from
+        self.policy._rollout_actor = self.actor
+        if self.cfg.eager or self.cfg.variant != "E" or self.cfg.device == "cpu":
+            self.world._captured_update = self.world._update_from
 
     def index(self, t):
         return (

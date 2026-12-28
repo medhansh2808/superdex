@@ -28,7 +28,7 @@ CPU hybrid uses native double-precision MuJoCo. The graph parity test uses CPU W
 
 ### GPU
 
-Each command below is independent. The default launcher includes profiling and a smoke run. Use --eager to disable learner compilation, learner graph capture and the hybrid interval graph while retaining mjlab's simulator implementation.
+Each command below is independent. The default launcher includes profiling and a smoke run. Actor–critic BPTT runs eagerly on GPU because backward triggered a forbidden stream synchronization during capture on the 4090. The default retains world-model acceleration. Use --eager to disable world-model compilation, world-model graph capture and the hybrid interval graph while retaining mjlab's simulator implementation.
 
 ```bash
 bash scripts/train_hybrid.sh --benchmark
