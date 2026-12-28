@@ -1,4 +1,8 @@
-# SuperDex research-v2
+# SuperDex
+
+**Start here** — [Hybrid +30° training, architecture, results and restart instructions](HYBRID.md). After pulling main on the 4090, run `bash scripts/train_hybrid.sh`. The launcher prepares dependencies, profiles the GPU, validates references, runs a smoke test and starts training.
+
+## Original research-v2 palm-up baseline
 
 Learn task-independent LEAP hand–cube dynamics from simulator interaction. Optimize a goal-conditioned actor for signed yaw through the frozen differentiable model, then collect fresh experience. The proof of concept is a palm-up hand, a 50 mm cube and two directions. This branch is experimental. Reliable continuous turns and downstream transfer remain open.
 
