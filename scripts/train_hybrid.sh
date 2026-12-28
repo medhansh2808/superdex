@@ -40,9 +40,10 @@ for candidate in "${SUPERDEX_PYTHON:-}" "$SUPERMIMIC_ROOT/.upstream/supermimic/.
     if compatible "$candidate"; then chosen=$candidate; break; fi
 done
 if [[ -z "$chosen" ]]; then
-    if ! command -v uv >/dev/null; then
+    # The upstream lock uses format revision 5. Older uv installations can reject it.
+    if ! command -v uv >/dev/null || ! printf '%s\n' 0.13.7 "$(uv --version | cut -d' ' -f2)" | sort -V -C; then
         python3 -m venv "$store/cache/uv-tool"
-        "$store/cache/uv-tool/bin/python" -m pip install 'uv==0.9.30'
+        "$store/cache/uv-tool/bin/python" -m pip install 'uv==0.13.7'
         export PATH="$store/cache/uv-tool/bin:$PATH"
     fi
     UV_PROJECT_ENVIRONMENT="$private" bash scripts/setup-upstream.sh
