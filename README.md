@@ -1,6 +1,6 @@
 # SuperDex
 
-**Five-object training** — [Multi-task commands, metrics and transfer](MULTITASK.md). Run `bash scripts/train_multitask.sh --all --smoke` before `bash scripts/train_multitask.sh --all`. The five skills are experimental.
+**Five-object training** — [Multi-task commands, metrics and transfer](MULTITASK.md). Run `bash scripts/train_five.sh --smoke` before `bash scripts/train_five.sh`. The palm is fixed, including during the cube toss. Each run writes native MuJoCo videos and scores in `rollouts.html`. All five reference motions work on calibrated starts. Robust control on perturbed starts remains experimental.
 
 **Single cube benchmark** — [Hybrid +30° training, architecture, results and restart instructions](HYBRID.md). After pulling main on the 4090, run `bash scripts/train_hybrid.sh`. The launcher prepares dependencies, profiles the GPU, validates references, runs a smoke test and starts training.
 
