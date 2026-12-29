@@ -1,0 +1,1 @@
+{"name":"coin","shape":"cylinder","radius":0.015,"length":0.004,"mass":0.009,"friction":[0.75,0.0002,0.00005],"skills":["coin_roll","ball_balance"],"color":[0.98,0.71,0.16,1]}

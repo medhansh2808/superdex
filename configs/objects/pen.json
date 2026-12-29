@@ -1,0 +1,1 @@
+{"name":"pen","shape":"capsule","radius":0.006,"length":0.14,"mass":0.018,"friction":[0.8,0.0003,0.0001],"skills":["pen_spin","screwdriver_turn","ball_balance"],"color":[0.95,0.36,0.12,1]}

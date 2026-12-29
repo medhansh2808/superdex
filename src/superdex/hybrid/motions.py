@@ -1,0 +1,182 @@
+"""Search and evaluate bounded servo commands. No object forces or state playback."""
+
+import torch
+
+from .skills import GOAL, metrics, reward, score
+
+
+def proposal(env, task, T, g, round_id, best):
+    n, device = env.n, env.device
+    t = torch.arange(T, device=device).float()[None, :]
+
+    def rand(*shape):
+        return torch.randn(n, *shape, generator=g, device=device)
+
+    delta = torch.zeros(n, T, 20, device=device)
+    if task == "cube_flip":
+        params = env.tensor([0.119526548, -0.23808229, 2, 6]) + rand(4) * env.tensor(
+            [0.025, 0.2, 1.0, 1.0]
+        )
+        params[0] = env.tensor([0.119526548, -0.23808229, 2, 6])
+        h, a, delay, length = params[:, :, None].unbind(1)
+        length = length.clamp(4, 8)
+        delta[:, :, 18] = h * ((t - 7 + length) / length).clamp(
+            0, 1
+        ).square() - 0.07 * ((t - 10) / 14).clamp(0, 1)
+        delta[:, :, 19] = (
+            a * ((t - 6 + delay) / 2).clamp(0, 1) * ((17 - t) / 7).clamp(0, 1)
+        )
+    else:
+        period = 32 + (rand(1) * 9).clamp(-16, 16)
+        phase = rand(1, 4) * 1.5
+        osc = torch.sin(6.283 * t[:, :, None] / period[..., None] + phase)
+        amp = rand(1, 4, 4) * 0.08
+        delta[:, :, :16] = (osc[..., None] * amp).flatten(2) * (t / 6).clamp_max(1)[
+            ..., None
+        ]
+    if env.name == "ball" and best is None:
+        from .grasps import shift_ball
+
+        offset = env.tensor(shift_ball(env.model, GOAL[task]))
+        delta[0, :, :16] = (t.T / 27).clamp_max(1) * offset
+    if best is not None:
+        noise = rand(20, 10)
+        noise = torch.nn.functional.interpolate(noise, size=T, mode="linear").transpose(
+            1, 2
+        )
+        scale = env.tensor([0.022] * 16 + [0.002, 0.002, 0.003, 0.035]) / round_id**0.5
+        count = max(n // 2, 1)
+        delta[:count] = best + noise[:count] * scale
+        delta[0] = best
+    delta[-1] = 0
+    return delta
+
+
+@torch.no_grad()
+def collect(
+    env,
+    task,
+    T,
+    seed,
+    *,
+    commands=None,
+    policy=None,
+    explore=False,
+    nominal=False,
+    level=1.0,
+):
+    g = torch.Generator(device=env.device).manual_seed(seed + 124)
+    s, c, base, valid = env.reset(seed, nominal)
+    prev = older = base
+    origin = s
+    noise = torch.zeros_like(base)
+    scale = env.tensor([0.0, 0.012, 0.045, 0.1])[
+        torch.arange(env.n, device=env.device) % 4, None
+    ] * env.tensor([1] * 16 + [0.035, 0.035, 0.06, 0.5])
+    phase = torch.zeros(env.n, device=env.device, dtype=torch.long)
+    total = torch.zeros_like(phase, dtype=torch.float32)
+    rows = {"s": [s], "c": [c]}
+    if policy is not None:
+        policy.activate()
+        policy.actor.eval()
+    for i in range(T):
+        if commands is None:
+            raw = policy.actor(
+                policy.obs(s, c, base, prev, older, phase, origin, total, level)
+            )
+            a = policy.combine(raw, base, prev, older, phase)
+        else:
+            a = base + commands[:, i]
+        if explore:
+            noise = (
+                0.88 * noise
+                + 0.475
+                * torch.randn(base.shape, generator=g, device=env.device)
+                * scale
+            )
+            a = a + noise
+        a = env.bound(a, prev, older)
+        n, nc, touch = env.step(a)
+        r, done, dp = reward(
+            task, s, n, origin, nc, a, prev, phase / T, total, GOAL[task] * level, False
+        )
+        for k, v in dict(
+            a=a,
+            s=n,
+            c=nc,
+            touch=touch,
+            valid=valid,
+            done=done.bool() & valid,
+            reward=r * valid,
+            progress_start=total,
+        ).items():
+            rows.setdefault(k, []).append(v)
+        older, prev, s, c, valid, phase, total = (
+            prev,
+            a,
+            n,
+            nc,
+            valid & ~done.bool(),
+            phase + 1,
+            total + dp,
+        )
+    ep = {k: torch.stack(v, 1) for k, v in rows.items()}
+    if not torch.isfinite(ep["s"]).all():
+        raise FloatingPointError(f"Invalid simulator state for {task}")
+    ep["base"] = base
+    ep.update(score(task, ep))
+    return ep
+
+
+def generate(env, task, cfg, log):
+    best = None
+    optimum = -float("inf")
+    demos = []
+    seed = cfg.seed
+    g = torch.Generator(device=env.device).manual_seed(seed)
+    for i in range(cfg.search):
+        delta = proposal(env, task, cfg.steps, g, i, best)
+        ep = collect(env, task, cfg.steps, seed + i, commands=delta, nominal=True)
+        for j in ep["success"].nonzero().flatten()[:8].tolist():
+            if not any(torch.equal(d["a"], ep["a"][j]) for d in demos):
+                demos.append({key: value[j].clone() for key, value in ep.items()})
+        rank = (
+            100 * ep["success"].float()
+            + ep["hold"] * 3
+            + ep["reached"].float()
+            + ep["reward"].sum(1)
+            - 3 * ep["drop"].float()
+        )
+        rank -= ((ep["progress"] / GOAL[task]) - 1).abs().clamp_max(2)
+        rank[~ep["stable"]] = -torch.inf
+        k = int(rank.argmax())
+        if float(rank[k]) > optimum:
+            optimum = float(rank[k])
+            best = ep["a"][k] - ep["base"][k]
+            ref = dict(
+                delta=best,
+                state=ep["s"][k],
+                success=bool(ep["success"][k]),
+                base=ep["base"][k],
+                task=task,
+                object=env.obj,
+                context=env.context,
+                seed=seed,
+                round=i,
+            )
+        log(
+            "search",
+            task=task,
+            round=i,
+            best_score=optimum if best is not None else None,
+            **metrics(ep),
+        )
+    if best is None:
+        raise RuntimeError(f"No stable {task} starts on this backend")
+    log("reference", task=task, strict_witness=ref["success"], round=ref["round"])
+    if demos:
+        ref["demonstrations"] = {
+            k: torch.stack([d[k] for d in demos]) for k in demos[0]
+        }
+    log("demonstrations", task=task, retained=len(demos))
+    return ref
