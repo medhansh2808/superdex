@@ -31,7 +31,7 @@ from importlib.metadata import version
 assert sys.version_info[:2] == (3,13)
 for pkg,v in dict(torch="2.15.0",mujoco_core="4.0.1",mujoco_warp="4.0.1",warp_lang="1.19.0",numpy="2.4.2",tensordict="0.11.0",imageio_ffmpeg="0.6.0",matplotlib="3.10.8").items():
     assert version(pkg).split("+")[0]==v, pkg
-import mujoco, torch, warp, tensordict, imageio_ffmpeg, matplotlib, supermimic, mjlab
+import mujoco, torch, warp, tensordict, imageio_ffmpeg, matplotlib, supermimic, mjlab, scipy
 '
 }
 private="$store/cache/venv-698ea39-$(uname -m)"
@@ -51,4 +51,8 @@ if [[ -z "$chosen" ]]; then
     compatible "$chosen"
 fi
 echo "Hybrid | $chosen | $store"
+if [[ ${1:-} == multitask ]]; then
+    shift
+    exec "$chosen" -u -m superdex.hybrid.multitask "$@"
+fi
 exec "$chosen" -u -m superdex.hybrid "$@"
