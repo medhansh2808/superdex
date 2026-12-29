@@ -40,11 +40,11 @@ def build(obj, mobile):
         )
 
     if shape == "compound":
-        geom("handle", "cylinder", [r, h / 2, 0], 0, obj["mass"] * 0.7, obj["color"])
+        geom("handle", "capsule", [r, h / 2 - r, 0], 0, obj["mass"] * 0.7, obj["color"])
         geom(
             "shaft",
-            "cylinder",
-            [0.004, h / 2, 0],
+            "capsule",
+            [0.004, h / 2 - 0.004, 0],
             h,
             obj["mass"] * 0.3,
             [0.7, 0.74, 0.78, 1],

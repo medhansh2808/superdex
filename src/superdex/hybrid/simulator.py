@@ -14,11 +14,15 @@ from .scene import Tips
 
 
 class Simulator:
-    def __init__(self, name, mobile, n, device):
+    def __init__(self, name, mobile, n, device, *, warp_cpu=False):
         self.name, self.mobile, self.n, self.device = name, mobile, n, device
         self.obj = objects.properties(name)
         self.model = m = objects.build(self.obj, mobile)
         cfg = leap_simulation_cfg()
+        # Reduce tangential impedance for the tool to prevent unstable Warp solves.
+        cfg.mujoco.impratio = self.obj.get("impratio", cfg.mujoco.impratio)
+        # Warp's default allocation of 64 constraint rows overflowed on the tool.
+        cfg.nconmax, cfg.njmax = 48, 192
         cfg.mujoco.apply(m)
         if m.opt.timestep != 0.002 or any(
             m.actuator(i).name != key + "_act"
@@ -42,8 +46,8 @@ class Simulator:
         for i, k in enumerate(grasps.TIPS):
             table[m.geom(k).id] = i
         self.table = table
-        self.gpu = device != "cpu"
-        if self.gpu:
+        self.use_warp = device != "cpu" or warp_cpu
+        if self.use_warp:
             import warp as wp
 
             self.sim = Simulation(num_envs=n, cfg=cfg, model=m, device=device)
@@ -93,7 +97,7 @@ class Simulator:
         return a.clamp(self.low, self.high)
 
     def state(self):
-        if self.gpu:
+        if self.use_warp:
             q, dq = self.q, self.dq
         else:
             q, dq = (
@@ -115,7 +119,7 @@ class Simulator:
         )
 
     def contacts(self):
-        if self.gpu:
+        if self.use_warp:
             pair = self.table[self.pairs.long().clamp(0, len(self.table) - 1)]
             a, b = pair.unbind(-1)
             ok = ((a < 0) ^ (b < 0)) & (self.dist <= 0) & (self.slots < self.count)
@@ -140,7 +144,7 @@ class Simulator:
         if not nominal:
             jitter = torch.randn(self.n, 16, generator=g, device=self.device) * 0.0015
             q[:, -23:-7] += jitter
-        if self.gpu:
+        if self.use_warp:
             self.sim.reset()
             self.q.copy_(q)
             self.dq.zero_()
@@ -161,24 +165,39 @@ class Simulator:
             & (s[:, 23:26].norm(dim=-1) < 0.06)
             & (s[:, 26:29].norm(dim=-1) < 1.5)
         )
+        finite = torch.isfinite(s).all(-1)
+        ok = ok & finite
+        if not ok.any():
+            raise RuntimeError(f"No valid {self.name} resets for seed {seed}")
+        if not finite.all():
+            # Padding only. Invalid slots never count as starts or enter replay.
+            print(
+                f"Rejected {int((~finite).sum())} nonfinite {self.name} resets, seed={seed}",
+                flush=True,
+            )
+            s = torch.where(finite[:, None], s, s[ok][0])
+        self.reset_ok = ok
         return s, c, u, ok
 
     def step(self, a):
         u = a[:, : self.model.nu]
-        if self.gpu:
+        if self.use_warp:
             self.u.copy_(u)
         else:
             for d, y in zip(self.data, u.numpy(), strict=True):
                 d.ctrl[:] = y
         # A 50 Hz sample alone misses short impacts during a toss.
         touched = None
-        for k in range(10 if self.mobile or self.gpu else 1):
-            if self.gpu:
+        for k in range(10 if self.mobile or self.use_warp else 1):
+            if self.use_warp:
                 self.sim.step()
             else:
                 for d in self.data:
                     mj.mj_step(self.model, d, nstep=1 if self.mobile else 10)
-            if self.mobile or not self.gpu or k == 9:
+            if self.mobile or not self.use_warp or k == 9:
                 c = self.contacts()
                 touched = c if touched is None else torch.maximum(touched, c)
-        return self.state(), c, touched
+        s = self.state()
+        # A rejected simulator slot can stay nonfinite until the next reset.
+        s = torch.where(self.reset_ok[:, None], s, torch.zeros_like(s))
+        return s, c, touched

@@ -103,7 +103,7 @@ def gradient_probe(p, seed):
         total = total + dp
         survival = survival * (1 - d)
         s, older, prev = n, prev, a
-    grad = torch.autograd.grad(ret.sum(), residual)[0]
+    grad = torch.autograd.grad(ret[ok].sum(), residual)[0]
     if not torch.isfinite(grad).all() or grad.norm() == 0:
         raise FloatingPointError("No usable gradient through dynamics")
     direction = torch.nn.functional.normalize(grad, dim=-1) * p.scale * 0.1
@@ -121,6 +121,7 @@ def gradient_probe(p, seed):
                 u + p.delta[j] + (direction * sign if not j else 0), prev, older
             )
             n, c, _ = env.step(a)
+            n = torch.where(alive[:, None], n, s)
             r, d, dp = reward(
                 p.task,
                 s,

@@ -81,6 +81,11 @@ def parse(root):
         p.add_argument("--" + key, type=float)
     p.add_argument("--independent", action="store_true")
     p.add_argument("--smoke", action="store_true")
+    p.add_argument(
+        "--warp-cpu",
+        action="store_true",
+        help="Exercise the Warp simulator without CUDA",
+    )
     p.add_argument("--no-video", action="store_true")
     args = p.parse_args()
 
@@ -147,6 +152,13 @@ def parse(root):
             p.error("Use --resume, evaluate, or select transfer mode")
     if args.device:
         d["device"] = args.device
+    if args.warp_cpu:
+        if args.device not in (None, "cpu"):
+            p.error("--warp-cpu requires a CPU device")
+        d["device"] = "cpu"
+    d["warp_cpu"] = args.warp_cpu or bool(
+        args.resume and not args.device and d.get("warp_cpu")
+    )
     if args.no_video:
         d["video"] = False
     for k in ("reserve_gb", "vram_budget_gb"):
@@ -205,7 +217,10 @@ def run(command, cfg, saved, root, out):
     )
     (out / "config.json").write_text(json.dumps(info, indent=2))
     log("configuration", **info)
-    verify(device, cfg.reserve_gb, cfg.vram_budget_gb)
+    if cfg.warp_cpu:
+        log("backend", simulator="MuJoCo Warp CPU")
+    else:
+        verify(device, cfg.reserve_gb, cfg.vram_budget_gb)
     refs = (
         saved["refs"]
         if saved
@@ -222,7 +237,11 @@ def run(command, cfg, saved, root, out):
                 "Shared GPU reserve reached. Lower --num-envs or start later."
             )
         env = envs[task] = Simulator(
-            cfg.objects[task], task == "cube_flip", cfg.num_envs, device
+            cfg.objects[task],
+            task == "cube_flip",
+            cfg.num_envs,
+            device,
+            warp_cpu=cfg.warp_cpu,
         )
         if task not in refs:
             refs[task] = generate(env, task, cfg, log)

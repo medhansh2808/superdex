@@ -97,6 +97,8 @@ def collect(
             a = a + noise
         a = env.bound(a, prev, older)
         n, nc, touch = env.step(a)
+        # Preserve the measured terminal transition. Discard all later samples.
+        n = torch.where(valid[:, None], n, s)
         r, done, dp = reward(
             task, s, n, origin, nc, a, prev, phase / T, total, GOAL[task] * level, False
         )

@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import unittest
 from types import SimpleNamespace
 
@@ -124,3 +125,26 @@ class Objects(unittest.TestCase):
         self.assertFalse(torch.equal(next(p.critic.parameters()), old[1]))
         self.assertGreater(float(actor.decoder[-1].weight.detach().norm()), 0.0)
         self.assertGreater(float(stats["Policy/grad_norm"]), 0.0)
+
+    @unittest.skipUnless(os.getenv("CHECK_WARP"), "opt-in Warp contact path on CPU")
+    def test_warp_objects(self):
+        for task, name in TASKS.items():
+            with self.subTest(task=task):
+                env = Simulator(name, task == "cube_flip", 4, "cpu", warp_cpu=True)
+                s, c, u, valid = env.reset(42, True)
+                self.assertTrue(valid.any(), name)
+                n, new, touched = env.step(u)
+                self.assertTrue(torch.isfinite(n).all())
+                self.assertTrue(torch.all(touched >= new))
+                self.assertLess(
+                    float((s[valid, :3] - n[valid, :3]).norm(dim=-1).median()), 0.01
+                )
+                self.assertTrue(c[valid].any(-1).all())
+                if name == "screwdriver":
+                    # Seed 42 hit a nonfinite cylinder contact on step 28.
+                    generate(env, task, settings(), lambda *a, **kw: None)
+                    # A single invalid tool reset used to poison all action gradients.
+                    state, _, _, accepted = env.reset(3000042)
+                    self.assertTrue(torch.isfinite(state).all())
+                    self.assertTrue(accepted.any())
+                    self.assertTrue(torch.isfinite(env.q).all())
