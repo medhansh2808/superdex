@@ -104,6 +104,7 @@ def parse(root):
         d = saved["cfg"].copy()
         d["source"] = str(path)
         if args.command == "evaluate":
+            d["video"] = not args.no_video
             if args.test_seed is not None:
                 d["test_seed"] = args.test_seed
             if args.num_envs:
