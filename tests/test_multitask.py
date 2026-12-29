@@ -83,6 +83,43 @@ class Objects(unittest.TestCase):
             float(demo["a"][..., 16:].diff(dim=1).abs().sub(env.v).max()), 1e-6
         )
 
+    def test_fixed_palm_references_and_feedback(self):
+        cfg = settings()
+        for task, name in TASKS.items():
+            with self.subTest(task=task):
+                env = Simulator(name, False, 4, "cpu")
+                ref = generate(env, task, cfg, lambda *a, **kw: None)
+                self.assertTrue(ref["success"])
+                self.assertEqual(env.model.nu, 16)
+                p = Policy(task, env, cfg, make_actor([task], cfg), Dynamics(128), ref)
+                torch.nn.init.constant_(p.actor.decoder[-1].bias, 0.1)
+                # Even a biased decoder must preserve the calibrated motion.
+                ep = collect(env, task, cfg.steps, 42, policy=p, nominal=True)
+                i = ref["grasp"]
+                self.assertTrue(ep["success"][i])
+                self.assertEqual(float(ep["a"][..., 16:].abs().max()), 0)
+                self.assertEqual(float(ep["s"][..., 45:].abs().max()), 0)
+                if task != "cube_flip":
+                    continue
+                self.assertFalse(ep["palm"][i].any())
+                self.assertTrue((ep["min_tips"][i, -15:] >= 2).all())
+                for key, bad in (
+                    ("palm", torch.ones_like(ep["palm"])),
+                    ("min_tips", torch.ones_like(ep["min_tips"])),
+                    ("touch", torch.ones_like(ep["touch"])),
+                ):
+                    self.assertFalse(
+                        score(task, ep | {key: bad}, finger_only=True)["success"].any()
+                    )
+                base = ep["base"]
+                raw = torch.ones_like(base)
+                phase = torch.zeros(len(base), dtype=torch.long)
+                s = ep["s"][:, 0].clone()
+                nominal = p.combine(raw, base, base, base, phase, s)
+                s[:, 0] += 0.01
+                perturbed = p.combine(raw, base, base, base, phase, s)
+                self.assertGreater(float((perturbed - nominal).abs().max()), 0.01)
+
     def test_terminal_sampling_and_learning(self):
         torch.manual_seed(42)
         cfg = settings()

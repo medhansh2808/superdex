@@ -18,7 +18,7 @@ from superdex.learn import seed_everything
 
 from .dynamics import Dynamics, fit
 from .motions import collect, generate
-from .multieval import controls, errors, gradient_probe, plot, video
+from .multieval import controls, errors, gallery, gradient_probe, plot, video
 from .multipolicy import Policy, make_actor
 from .objects import ROOT, properties
 from .replay import Replay
@@ -80,6 +80,27 @@ def parse(root):
     for key in ["residual", "lr", "reserve-gb", "vram-budget-gb"]:
         p.add_argument("--" + key, type=float)
     p.add_argument("--independent", action="store_true")
+    p.add_argument("--feedback", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument(
+        "--calibration",
+        action="store_true",
+        help="Replay the exact reference starts separately from test resets",
+    )
+    p.add_argument(
+        "--native-references",
+        action="store_true",
+        help="Select reference commands on native MuJoCo",
+    )
+    p.add_argument(
+        "--report",
+        action="store_true",
+        help="Evaluate the final checkpoint on both native reset sets",
+    )
+    p.add_argument(
+        "--wrist-assisted",
+        action="store_true",
+        help="Use the previous moving mount for cube_flip",
+    )
     p.add_argument("--smoke", action="store_true")
     p.add_argument(
         "--warp-cpu",
@@ -88,6 +109,10 @@ def parse(root):
     )
     p.add_argument("--no-video", action="store_true")
     args = p.parse_args()
+    if args.calibration and args.command != "evaluate":
+        p.error("--calibration belongs to evaluate")
+    if args.report and args.command not in ("train", "transfer"):
+        p.error("--report requires training")
 
     def read(name):
         return json.loads((ROOT / f"{name}.json").read_text())
@@ -107,6 +132,13 @@ def parse(root):
         if saved["version"] != 1:
             p.error("Unsupported checkpoint schema")
         d = saved["cfg"].copy()
+        # Original checkpoints predate the fixed-palm finger flip.
+        d.setdefault("wrist_assisted", True)
+        d.setdefault("feedback", False)
+        if args.feedback is not None and args.feedback != d["feedback"]:
+            p.error("Feedback mode must match the checkpoint")
+        if args.wrist_assisted and not d["wrist_assisted"]:
+            p.error("Cannot attach a wrist to a fixed-palm checkpoint")
         d["source"] = str(path)
         if args.command == "evaluate":
             selected = [args.task] if args.task else args.tasks
@@ -157,6 +189,10 @@ def parse(root):
             p.error("Use --resume, evaluate, or select transfer mode")
     if args.device:
         d["device"] = args.device
+    d["calibration"] = args.calibration
+    d["report"] = args.report
+    if not saved:
+        d["native_references"] = args.native_references
     if args.warp_cpu:
         if args.device not in (None, "cpu"):
             p.error("--warp-cpu requires a CPU device")
@@ -243,14 +279,28 @@ def run(command, cfg, saved, root, out):
             )
         env = envs[task] = Simulator(
             cfg.objects[task],
-            task == "cube_flip",
-            cfg.num_envs,
+            task == "cube_flip" and cfg.wrist_assisted,
+            1 if cfg.calibration else cfg.num_envs,
             device,
             warp_cpu=cfg.warp_cpu,
         )
         if task not in refs:
-            refs[task] = generate(env, task, cfg, log)
+            if saved:
+                raise ValueError(f"Missing saved reference for {task}")
+            if cfg.native_references:
+                # Generate once on the authoritative backend. Do not let
+                # different world counts change which trajectory is selected.
+                ref_env = Simulator(cfg.objects[task], env.mobile, 4, "cpu")
+                settings = SimpleNamespace(**(vars(cfg) | {"search": 1}))
+                refs[task] = generate(ref_env, task, settings, log)
+            else:
+                refs[task] = generate(env, task, cfg, log)
         ref = refs[task]
+        if cfg.calibration:
+            # One real rollout per controller. Never duplicate a nominal start.
+            idx = ref.get("grasp", 0)
+            env.poses = env.poses[idx : idx + 1]
+            env.ctrl = env.ctrl[idx : idx + 1]
         if (
             ref["object"] != env.obj
             or ref["task"] != task
@@ -258,6 +308,12 @@ def run(command, cfg, saved, root, out):
             or not torch.allclose(ref["context"].to(device), env.context)
         ):
             raise ValueError(f"Incompatible {task} reference")
+        backend = "warp" if env.use_warp else "native"
+        if ref.get("backend", backend) != backend and not saved:
+            # Reference commands transfer, contact targets and successors
+            # must come from the actual collection backend.
+            ref.pop("demonstrations", None)
+            log("cross_backend", task=task, reference=ref["backend"], simulator=backend)
         if "demonstrations" in ref:
             ref["demonstrations"] = {
                 k: v.to(device) for k, v in ref["demonstrations"].items()
@@ -368,17 +424,28 @@ def run(command, cfg, saved, root, out):
                     ("hold", torch.zeros_like(p.delta)),
                     ("script", p.delta),
                 ]:
-                    ep = collect(p.env, task, cfg.steps, seed, commands=delta[None])
+                    ep = collect(
+                        p.env,
+                        task,
+                        cfg.steps,
+                        seed,
+                        commands=delta[None],
+                        nominal=cfg.calibration,
+                    )
                     baseline[task] = metrics(ep)
                     log(key, task=task, epoch=epoch, **baseline[task])
                     if render and key == "script":
                         video(p, ep, out, log, key)
-            ep = collect(p.env, task, cfg.steps, seed, policy=p)
+            ep = collect(
+                p.env, task, cfg.steps, seed, policy=p, nominal=cfg.calibration
+            )
             stats = metrics(ep)
             if not stats["valid_starts"]:
                 raise RuntimeError(f"No valid validation starts for {task}")
             log(
-                "test" if test else "validation",
+                "calibration"
+                if cfg.calibration
+                else ("test" if test else "validation"),
                 task=task,
                 epoch=epoch,
                 samples=samples,
@@ -418,6 +485,15 @@ def run(command, cfg, saved, root, out):
         b = buffers[p.task]
         new = int(ep["valid"].sum())
         collected = metrics(ep)
+        if initial and p.env.use_warp and refs[p.task].get("backend") == "native":
+            measured = collect(
+                p.env, p.task, cfg.steps, cfg.seed, nominal=True, commands=p.delta[None]
+            )
+            # Only keep one copy of each nominal grasp, including failures.
+            measured = {k: v[: len(p.env.poses)] for k, v in measured.items()}
+            log("warp_reference", task=p.task, **metrics(measured))
+            new += int(measured["valid"].sum())
+            ep = {k: torch.cat([x, measured[k]]) for k, x in ep.items()}
         if initial and "demonstrations" in refs[p.task]:
             demos = refs[p.task]["demonstrations"]
             ep = {k: torch.cat([x, demos[k]]) for k, x in ep.items()}
@@ -506,6 +582,27 @@ def main():
     out = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     with torch.compiler.set_stance("force_eager"):
         run(command, cfg, saved, root, out)
+        if cfg.report:
+            # Never select a checkpoint or tune feedback on these results.
+            source = out / "latest.pt"
+            checkpoint = load(source)
+            for calibrated, label in [(True, "calibration"), (False, "heldout")]:
+                folder = out / label
+                folder.mkdir()
+                options = dict(
+                    device="cpu",
+                    warp_cpu=False,
+                    source=str(source),
+                    report=False,
+                    calibration=calibrated,
+                    num_envs=1 if calibrated else 16,
+                )
+                report = SimpleNamespace(**(vars(cfg) | options))
+                print(f"Native {label} evaluation in {folder}", flush=True)
+                run("evaluate", report, checkpoint, root, folder)
+            if cfg.video:
+                gallery(out / "calibration", out / "heldout", out / "rollouts.html")
+                print(f"Offline videos and scores in {out / 'rollouts.html'}", flush=True)
 
 
 if __name__ == "__main__":

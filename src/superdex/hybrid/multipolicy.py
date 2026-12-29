@@ -14,7 +14,7 @@ from superdex.learn import (
 from superdex.tasks import quat_conj, quat_mul, rotation_6d
 
 from .dynamics import features
-from .skills import GOAL, reward
+from .skills import GOAL, increment, reward
 
 
 def make_actor(tasks, cfg):
@@ -48,10 +48,14 @@ class Policy:
         self.representation.dt = 0.02
         self.delta = ref["delta"]
         self.desired = ref["state"]
+        self.feedback = getattr(cfg, "feedback", False) and ref["success"]
         self.scale = env.tensor([cfg.residual] * 16 + [0.01, 0.01, 0.01, 0.09])
         self.critic = build_mlp(198, (128, 64), 1).to(cfg.device)
         self.level = (
-            0.25 if task in ("pen_spin", "coin_roll", "screwdriver_turn") else 1.0
+            0.25
+            if not ref["success"]
+            and task in ("pen_spin", "coin_roll", "screwdriver_turn")
+            else 1.0
         )
         self.learner = learner = InstrumentedLearner(
             actor,
@@ -74,9 +78,23 @@ class Policy:
     def activate(self):
         self.actor.set_slot_mix({self.task: 1.0})
 
-    def combine(self, raw, base, prev, older, t):
-        ref = base + self.delta[t.clamp_max(self.cfg.steps - 1)]
-        return self.env.bound(ref + raw.tanh() * self.scale, prev, older)
+    def combine(self, raw, base, prev, older, t, s):
+        i = t.clamp_max(self.cfg.steps - 1)
+        ref = base + self.delta[i]
+        correction = raw.tanh() * self.scale
+        if self.feedback:
+            # A small constant bias at release can destroy a successful toss.
+            # Let the actor correct deviations, preserving the verified path
+            # exactly at zero error. Only current/predicted state enters here.
+            target = self.desired[i]
+            error = (
+                ((s[:, :3] - target[:, :3]) / 0.01).square().sum(-1)
+                + (increment(target, s) / 0.25).square().sum(-1)
+                + ((s[:, 7:23] - target[:, 7:23]) / 0.05).square().mean(-1)
+                + ((s[:, 23:26] - target[:, 23:26]) / 0.25).square().sum(-1)
+            )
+            correction = correction * (error / (1 + error))[:, None]
+        return self.env.bound(ref + correction, prev, older)
 
     def obs(self, s, c, base, prev, older, t, x, total, level):
         i = t.clamp_max(self.cfg.steps - 1)
@@ -124,7 +142,7 @@ class Policy:
         )
 
     def step(self, raw):
-        a = self.combine(raw, self.base, self.prev, self.older, self.t)
+        a = self.combine(raw, self.base, self.prev, self.older, self.t, self.s)
         n, logits = self.dynamics(self.env, self.s, self.c, a)
         c = logits.sigmoid()
         r, done, dp = reward(
@@ -139,6 +157,7 @@ class Policy:
             self.total,
             GOAL[self.task] * self.level,
             True,
+            finger_only=self.env.finger_flip,
         )
         r = r - 0.002 * raw.tanh().square().mean(-1)
         self.s, self.c, self.prev, self.older, self.t, self.total = (

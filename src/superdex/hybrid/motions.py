@@ -1,8 +1,22 @@
 """Search and evaluate bounded servo commands. No object forces or state playback."""
 
+import json
+
+import numpy as np
 import torch
 
+from .objects import ROOT
 from .skills import GOAL, metrics, reward, score
+
+
+def primitive(env, T):
+    """Interpolate calibrated finger target offsets and then keep the grip."""
+    path = ROOT / f"{env.name}_motion.json"
+    row = json.loads(path.read_text())
+    key = [0, *row["steps"]]
+    delta = np.vstack([np.zeros(16), row["delta"]])
+    times = np.arange(1, T + 1)
+    return env.tensor(np.stack([np.interp(times, key, joint) for joint in delta.T], 1))
 
 
 def proposal(env, task, T, g, round_id, best):
@@ -13,7 +27,12 @@ def proposal(env, task, T, g, round_id, best):
         return torch.randn(n, *shape, generator=g, device=device)
 
     delta = torch.zeros(n, T, 20, device=device)
-    if task == "cube_flip":
+    if env.finger_flip:
+        # Launch, release, then return to the receiving grasp. The wrist does
+        # not exist in this model. Preserve the calibrated command in slot 0.
+        delta[:, :2, :16] = env.pulses + 0.004 * rand(2, 16)
+        delta[0, :2, :16] = env.pulses
+    elif task == "cube_flip":
         params = env.tensor([0.119526548, -0.23808229, 2, 6]) + rand(4) * env.tensor(
             [0.025, 0.2, 1.0, 1.0]
         )
@@ -37,6 +56,14 @@ def proposal(env, task, T, g, round_id, best):
         delta[:, :, 19] = (
             a * ((t - 6 + delay) / 2).clamp(0, 1) * ((17 - t) / 7).clamp(0, 1)
         )
+    elif (env.name, task) in {
+        ("pen", "pen_spin"),
+        ("coin", "coin_roll"),
+        ("screwdriver", "screwdriver_turn"),
+    }:
+        motion = primitive(env, T)
+        delta[:, :, :16] = motion + rand(1, 16) * 0.004
+        delta[0, :, :16] = motion
     else:
         period = 32 + (rand(1) * 9).clamp(-16, 16)
         phase = rand(1, 4) * 1.5
@@ -56,6 +83,8 @@ def proposal(env, task, T, g, round_id, best):
             1, 2
         )
         scale = env.tensor([0.022] * 16 + [0.002, 0.002, 0.003, 0.035]) / round_id**0.5
+        if env.finger_flip:
+            noise[:, :2] *= 0.08
         count = max(n // 2, 1)
         delta[:count] = best + noise[:count] * scale
         delta[0] = best
@@ -95,7 +124,7 @@ def collect(
             raw = policy.actor(
                 policy.obs(s, c, base, prev, older, phase, origin, total, level)
             )
-            a = policy.combine(raw, base, prev, older, phase)
+            a = policy.combine(raw, base, prev, older, phase, s)
         else:
             a = base + commands[:, i]
         if explore:
@@ -108,10 +137,24 @@ def collect(
             a = a + noise
         a = env.bound(a, prev, older)
         n, nc, touch = env.step(a)
+        if env.finger_flip:
+            rows.setdefault("palm", []).append(env.palm_touch)
+            rows.setdefault("min_tips", []).append(env.min_tips)
         # Preserve the measured terminal transition. Discard all later samples.
         n = torch.where(valid[:, None], n, s)
         r, done, dp = reward(
-            task, s, n, origin, nc, a, prev, phase / T, total, GOAL[task] * level, False
+            task,
+            s,
+            n,
+            origin,
+            nc,
+            a,
+            prev,
+            phase / T,
+            total,
+            GOAL[task] * level,
+            False,
+            finger_only=env.finger_flip,
         )
         for k, v in dict(
             a=a,
@@ -137,7 +180,7 @@ def collect(
     if not torch.isfinite(ep["s"]).all():
         raise FloatingPointError(f"Invalid simulator state for {task}")
     ep["base"] = base
-    ep.update(score(task, ep))
+    ep.update(score(task, ep, finger_only=env.finger_flip))
     return ep
 
 
@@ -165,7 +208,8 @@ def generate(env, task, cfg, log):
         k = int(rank.argmax())
         if float(rank[k]) > optimum:
             optimum = float(rank[k])
-            best = ep["a"][k] - ep["base"][k]
+            # Reproduce the original input to bound() even for clipped commands.
+            best = delta[k].clone()
             ref = dict(
                 delta=best,
                 state=ep["s"][k],
@@ -176,6 +220,8 @@ def generate(env, task, cfg, log):
                 context=env.context,
                 seed=seed,
                 round=i,
+                grasp=k % len(env.poses),
+                backend="warp" if env.use_warp else "native",
             )
         log(
             "search",

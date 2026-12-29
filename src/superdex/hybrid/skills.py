@@ -58,7 +58,9 @@ def progress(task, s, n, x):
     return (delta * axis(s)).sum(-1)
 
 
-def reward(task, s, n, x, c, a, prev, phase, total, goal, imagined):
+def reward(
+    task, s, n, x, c, a, prev, phase, total, goal, imagined, *, finger_only=False
+):
     g = gap(task, n, x)
     done = ((g - 1) * 35).sigmoid() if imagined else (g > 1).float()
     supported = 1 - (1 - c).prod(-1)
@@ -72,6 +74,14 @@ def reward(task, s, n, x, c, a, prev, phase, total, goal, imagined):
         # A stationary cup used to earn the catch reward throughout the episode.
         step = step * (1 - supported) * torch.sigmoid((rise - 0.035) * 90)
         earned = torch.sigmoid((total + step - 5.9) * 4)
+        if finger_only:
+            # Flight starts immediately. Credit reception only with two or
+            # more predicted fingertips, using the independent Bernoulli model.
+            flying = (phase < 0.37) & (total < 5.9)
+            zero, one = torch.ones_like(g), torch.zeros_like(g)
+            for tip in c[..., :4].unbind(-1):
+                zero, one = zero * (1 - tip), one * (1 - tip) + zero * tip
+            supported = (1 - zero - one).clamp(0, 1)
         catch = earned * supported * (0.6 + 1.8 * quiet + torch.exp(-g * 4))
         score = torch.where(
             flying,
@@ -102,7 +112,7 @@ def reward(task, s, n, x, c, a, prev, phase, total, goal, imagined):
     return r * (1 - done) - done, done, step
 
 
-def score(task, ep):
+def score(task, ep, *, finger_only=False):
     """Require a valid start and uninterrupted end hold. Never join two flights."""
     s, c = ep["s"], ep["c"][:, 1:]
     x = s[:, :1]
@@ -126,6 +136,17 @@ def score(task, ep):
         p = (rotation * flight).cummax(1).values
         target = p >= goal
         support = support & (gap(task, n, x) < 0.6)
+        if finger_only:
+            # The object must leave the fingers and return without a palm
+            # bounce. Check support over all 2 ms steps of each final interval.
+            initial = ep["c"][:, 0, :4].sum(-1) >= 2
+            support = (
+                support
+                & initial[:, None]
+                & ~ep["palm"].any(1, keepdim=True)
+                & (ep["min_tips"] >= 2)
+                & (c[..., :4].sum(-1) >= 2)
+            )
     elif task == "ball_balance":
         support = c[..., :4].any(-1) & ~c[..., 4].bool()
         delta = n[..., :3] - x[..., :3]

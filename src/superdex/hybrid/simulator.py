@@ -38,13 +38,25 @@ class Simulator:
         self.low, self.high = self.tensor(
             np.pad(m.actuator_ctrlrange, ((0, 20 - m.nu), (0, 0)))
         ).T
-        poses, ctrl = zip(*grasps.bank(m, name, mobile), strict=True)
+        self.finger_flip = name == "cube" and not mobile
+        if self.finger_flip:
+            import json
+
+            calibration = json.loads((objects.ROOT / "finger_flip.json").read_text())
+            poses, ctrl = [calibration["qpos"]], [calibration["preload"]]
+            self.pulses = self.tensor(calibration["pulses"])
+        else:
+            poses, ctrl = zip(*grasps.bank(m, name, mobile), strict=True)
         self.poses = self.tensor(np.stack(poses))
         self.ctrl = self.tensor(np.pad(np.stack(ctrl), ((0, 0), (0, 20 - m.nu))))
         table = np.full(m.ngeom, 4)
         table[m.geom_bodyid == m.body("item").id] = -1
         for i, k in enumerate(grasps.TIPS):
             table[m.geom(k).id] = i
+        # Keep palm touches separate from distal finger links for scoring only.
+        self.channels = 6 if self.finger_flip else 5
+        if self.finger_flip:
+            table[m.geom_bodyid == m.body("palm").id] = 5
         self.table = table
         self.use_warp = device != "cpu" or warp_cpu
         if self.use_warp:
@@ -123,18 +135,25 @@ class Simulator:
             pair = self.table[self.pairs.long().clamp(0, len(self.table) - 1)]
             a, b = pair.unbind(-1)
             ok = ((a < 0) ^ (b < 0)) & (self.dist <= 0) & (self.slots < self.count)
-            idx = self.world.long().clamp(0, self.n - 1) * 5 + torch.maximum(
-                a, b
-            ).clamp_min(0)
-            counts = torch.zeros(self.n * 5, device=self.device, dtype=torch.long)
+            idx = self.world.long().clamp(
+                0, self.n - 1
+            ) * self.channels + torch.maximum(a, b).clamp_min(0)
+            counts = torch.zeros(
+                self.n * self.channels, device=self.device, dtype=torch.long
+            )
             counts.index_add_(0, idx, ok.long())
-            return (counts.view(-1, 5) > 0).float()
-        result = np.zeros((self.n, 5), np.float32)
-        for row, d in zip(result, self.data, strict=True):
-            pair = self.table[d.contact.geom[d.contact.dist <= 0]]
-            a, b = pair.T
-            row[np.maximum(a, b)[(a < 0) ^ (b < 0)]] = 1
-        return self.tensor(result)
+            labels = (counts.view(-1, self.channels) > 0).float()
+        else:
+            result = np.zeros((self.n, self.channels), np.float32)
+            for row, d in zip(result, self.data, strict=True):
+                pair = self.table[d.contact.geom[d.contact.dist <= 0]]
+                a, b = pair.T
+                row[np.maximum(a, b)[(a < 0) ^ (b < 0)]] = 1
+            labels = self.tensor(result)
+        if self.finger_flip:
+            self.palm = labels[:, 5].bool()
+            labels = torch.cat([labels[:, :4], labels[:, 4:].amax(1, keepdim=True)], 1)
+        return labels
 
     def reset(self, seed, nominal=False):
         g = torch.Generator(device=self.device).manual_seed(seed)
@@ -167,6 +186,8 @@ class Simulator:
         )
         finite = torch.isfinite(s).all(-1)
         ok = ok & finite
+        if self.finger_flip:
+            ok = ok & ~self.palm & (c[:, :4].sum(-1) >= 2)
         if not ok.any():
             raise RuntimeError(f"No valid {self.name} resets for seed {seed}")
         if not finite.all():
@@ -188,15 +209,24 @@ class Simulator:
                 d.ctrl[:] = y
         # A 50 Hz sample alone misses short impacts during a toss.
         touched = None
-        for k in range(10 if self.mobile or self.use_warp else 1):
+        trace = self.name == "cube"
+        for k in range(10 if trace or self.use_warp else 1):
             if self.use_warp:
                 self.sim.step()
             else:
                 for d in self.data:
-                    mj.mj_step(self.model, d, nstep=1 if self.mobile else 10)
-            if self.mobile or not self.use_warp or k == 9:
+                    mj.mj_step(self.model, d, nstep=1 if trace else 10)
+            if trace or not self.use_warp or k == 9:
                 c = self.contacts()
                 touched = c if touched is None else torch.maximum(touched, c)
+                if self.finger_flip:
+                    tips = c[:, :4].sum(-1)
+                    self.palm_touch = (
+                        self.palm if k == 0 else self.palm_touch | self.palm
+                    )
+                    self.min_tips = (
+                        tips if k == 0 else torch.minimum(self.min_tips, tips)
+                    )
         s = self.state()
         # A rejected simulator slot can stay nonfinite until the next reset.
         s = torch.where(self.reset_ok[:, None], s, torch.zeros_like(s))

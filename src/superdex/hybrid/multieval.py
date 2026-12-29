@@ -41,6 +41,7 @@ def errors(p, ep):
             total,
             GOAL[p.task],
             True,
+            finger_only=p.env.finger_flip,
         )
         total = total + dp
         ret = ret + survival * r
@@ -98,6 +99,7 @@ def gradient_probe(p, seed):
             total,
             GOAL[p.task],
             True,
+            finger_only=env.finger_flip,
         )
         ret = ret + r * survival
         total = total + dp
@@ -134,6 +136,7 @@ def gradient_probe(p, seed):
                 total,
                 GOAL[p.task],
                 False,
+                finger_only=env.finger_flip,
             )
             result = result + alive * r
             total = total + dp
@@ -163,6 +166,19 @@ def video(p, ep, out, log, prefix):
         132,
         -24,
     )
+    if not p.env.mobile:
+        # Look along the axis of the requested turn where possible.
+        cam.distance, cam.azimuth, cam.elevation, height = {
+            "cube": (0.45, 149, -15, 0.221),
+            "pen": (0.31, 111, -68, 0.227),
+            "coin": (0.235, 187, -18, 0.23),
+            "ball": (0.31, 91, -32, 0.218),
+            "screwdriver": (0.36, 108, -58, 0.207),
+        }[p.env.name]
+        cam.lookat[2] = height
+        m.vis.headlight.ambient[:] = 0.65
+        m.vis.headlight.diffuse[:] = 0.55
+        m.vis.headlight.specular[:] = 0.12
     try:
         with mj.Renderer(m, height=480, width=640) as renderer:
             for value, label in [(True, "success"), (False, "failure")]:
@@ -182,6 +198,25 @@ def video(p, ep, out, log, prefix):
                         d.qpos[-23:-7], d.qpos[-7:] = s[7:23], s[:7]
                         mj.mj_forward(m, d)
                         renderer.update_scene(d, camera=cam)
+                        # Visual-only orientation cues on symmetric objects.
+                        if p.env.name in ("pen", "screwdriver", "coin"):
+                            body = d.body("item")
+                            radius = p.env.obj["radius"]
+                            local = {
+                                "pen": [0, 0, 0.065],
+                                "coin": [0.010, 0, 0.002],
+                                "screwdriver": [radius, 0, -0.024],
+                            }[p.env.name]
+                            scene = renderer.scene
+                            mj.mjv_initGeom(
+                                scene.geoms[scene.ngeom],
+                                mj.mjtGeom.mjGEOM_SPHERE,
+                                np.full(3, min(radius, 0.0035)),
+                                body.xpos + body.xmat.reshape(3, 3) @ local,
+                                np.eye(3).ravel(),
+                                np.array([0.04, 0.12, 0.28, 1], np.float32),
+                            )
+                            scene.ngeom += 1
                         writer.send(np.ascontiguousarray(renderer.render()))
                 finally:
                     writer.close()
@@ -205,6 +240,72 @@ def controls(p, ep):
             1000 * (drift * ep["valid"]).sum() / valid.sum().clamp_min(1)
         ),
     )
+
+
+def gallery(calibration, heldout, destination):
+    """Package measured MP4s and scores together for offline viewing."""
+    import base64
+    import json
+
+    def load(folder):
+        rows = (
+            json.loads(line)
+            for line in (folder / "metrics.jsonl").read_text().splitlines()
+        )
+        return {
+            (r["task"], r["stage"]): r
+            for r in rows
+            if r["stage"] in ("script", "calibration", "test")
+        }
+
+    def clip(folder, task, result):
+        path = next(folder.glob(f"policy-{task}-{result}-*.mp4"), None)
+        if path is None:
+            return "<p>No clip recorded</p>"
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f'<video controls muted loop playsinline src="data:video/mp4;base64,{encoded}"></video>'
+
+    def outcome(row):
+        return "success" if row["success"] else "failure"
+
+    def count(row, key="success"):
+        n = row["valid_starts"]
+        return f"{round(row[key] * n)}/{n}"
+
+    fixed, test = load(calibration), load(heldout)
+    cards = []
+    for (task, stage), r in test.items():
+        if stage != "test":
+            continue
+        nominal = fixed[task, "calibration"]
+        script = test[task, "script"]
+        cards.append(f"""
+<section><h2>{task.replace("_", " ").title()}</h2>
+<p>Held-out policy <b>{count(r)}</b> &nbsp; Script {count(script)}
+ &nbsp; Policy drops {count(r, "drop")} &nbsp; Valid starts {r["valid_starts"]}/{r["attempts"]}</p>
+<div><article>Calibrated start · {outcome(nominal)}{clip(calibration, task, outcome(nominal))}</article>
+<article>Held-out success{clip(heldout, task, "success")}</article>
+<article>Held-out failure{clip(heldout, task, "failure")}</article></div></section>""")
+    html = (
+        """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>SuperDex / Native evaluation</title><style>
+body{max-width:1280px;margin:2em auto;padding:0 3%;background:#10151c;color:#e8edf6;font:16px system-ui}
+section{border-top:1px solid #384252;margin-top:2em}div{display:grid;gap:1em;grid-template-columns:repeat(3,1fr)}
+article{color:#b5c8df}video{display:block;width:100%;margin-top:8px;border-radius:8px}b{color:#70dcb7}
+button{color:inherit;background:#29384c;border:0;padding:.6em 1em;border-radius:6px;cursor:pointer}
+@media(max-width:680px){div{grid-template-columns:1fr}}</style>
+<h1>SuperDex / Native MuJoCo</h1>
+<p>Calibrated starts replay the reference setup. Corrections can be zero.
+Held-out scores use perturbed starts. Each available video shows the first valid trial with that outcome.</p>
+<button onclick="play(.25)">Quarter speed</button> <button onclick="play(.5)">Half speed</button>
+<button onclick="play(1)">Real time</button> <button onclick="for(const v of videos)v.pause()">Pause</button>
+"""
+        + "".join(cards)
+        + """
+<script>const videos=document.querySelectorAll("video");
+function play(rate){for(const v of videos){v.playbackRate=rate;v.currentTime=0;v.play()}}</script>"""
+    )
+    destination.write_text(html, encoding="utf-8")
 
 
 def plot(out, tasks):
