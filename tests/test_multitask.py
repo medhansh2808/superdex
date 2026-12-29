@@ -140,6 +140,9 @@ class Objects(unittest.TestCase):
                     float((s[valid, :3] - n[valid, :3]).norm(dim=-1).median()), 0.01
                 )
                 self.assertTrue(c[valid].any(-1).all())
+                if task == "cube_flip":
+                    ref = generate(env, task, settings(), lambda *a, **kw: None)
+                    self.assertTrue(ref["success"])
                 if name == "screwdriver":
                     # Seed 42 hit a nonfinite cylinder contact on step 28.
                     generate(env, task, settings(), lambda *a, **kw: None)

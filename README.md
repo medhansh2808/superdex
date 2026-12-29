@@ -1,6 +1,8 @@
 # SuperDex
 
-**Start here** — [Hybrid +30° training, architecture, results and restart instructions](HYBRID.md). After pulling main on the 4090, run `bash scripts/train_hybrid.sh`. The launcher prepares dependencies, profiles the GPU, validates references, runs a smoke test and starts training.
+**Five-object training** — [Multi-task commands, metrics and transfer](MULTITASK.md). Run `bash scripts/train_multitask.sh --all --smoke` before `bash scripts/train_multitask.sh --all`. The five skills are experimental.
+
+**Single cube benchmark** — [Hybrid +30° training, architecture, results and restart instructions](HYBRID.md). After pulling main on the 4090, run `bash scripts/train_hybrid.sh`. The launcher prepares dependencies, profiles the GPU, validates references, runs a smoke test and starts training.
 
 ## Original research-v2 palm-up baseline
 

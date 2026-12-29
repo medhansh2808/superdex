@@ -109,6 +109,11 @@ def parse(root):
         d = saved["cfg"].copy()
         d["source"] = str(path)
         if args.command == "evaluate":
+            selected = [args.task] if args.task else args.tasks
+            if selected:
+                if not set(selected).issubset(d["tasks"]):
+                    p.error("Requested skill missing from checkpoint")
+                d["tasks"] = selected
             d["video"] = not args.no_video
             if args.test_seed is not None:
                 d["test_seed"] = args.test_seed
@@ -270,7 +275,8 @@ def run(command, cfg, saved, root, out):
     if cfg.mode == "frozen":
         model.requires_grad_(False)
     policies, buffers, opts = {}, {}, [world_opt]
-    shared = None if cfg.independent else make_actor(cfg.tasks, cfg)
+    trained_tasks = saved["cfg"]["tasks"] if saved else cfg.tasks
+    shared = None if cfg.independent else make_actor(trained_tasks, cfg)
     shared_opts = None
     for task in cfg.tasks:
         actor = shared if shared is not None else make_actor([task], cfg)

@@ -18,6 +18,17 @@ def proposal(env, task, T, g, round_id, best):
             [0.025, 0.2, 1.0, 1.0]
         )
         params[0] = env.tensor([0.119526548, -0.23808229, 2, 6])
+        # Second proposal from a 32-world Warp CPU search (seed 42, row 19).
+        # Rerank in the live backend. Small timing differences affect release.
+        if env.use_warp and n >= 3 and round_id == 0:
+            params[1] = env.tensor(
+                [
+                    0.1339016705751419,
+                    -0.36642712354660034,
+                    -0.20639848709106445,
+                    5.249197006225586,
+                ]
+            )
         h, a, delay, length = params[:, :, None].unbind(1)
         length = length.clamp(4, 8)
         delta[:, :, 18] = h * ((t - 7 + length) / length).clamp(
