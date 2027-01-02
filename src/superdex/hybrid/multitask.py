@@ -458,7 +458,8 @@ def run(command, cfg, saved, root, out):
             )
             quality.append(
                 stats["success"]
-                - 0.25 * stats["drop"]
+                - 0.25
+                * (stats["drop"] + stats["numerical_failures"] / stats["valid_starts"])
                 + 0.025 * stats["simulator_return"]
             )
             if render:
@@ -496,6 +497,8 @@ def run(command, cfg, saved, root, out):
             ep = {k: torch.cat([x, measured[k]]) for k, x in ep.items()}
         if initial and "demonstrations" in refs[p.task]:
             demos = refs[p.task]["demonstrations"]
+            if "numerical_failure" not in demos:
+                demos = demos | {"numerical_failure": torch.zeros_like(demos["stable"])}
             ep = {k: torch.cat([x, demos[k]]) for k, x in ep.items()}
         b.add(ep)
         samples += new
@@ -512,7 +515,10 @@ def run(command, cfg, saved, root, out):
         )
         if not initial and p.level < 1:
             passed = (
-                (ep["progress"] >= p.level * GOAL[p.task]) & ~ep["drop"] & ep["stable"]
+                (ep["progress"] >= p.level * GOAL[p.task])
+                & ~ep["drop"]
+                & ~ep["numerical_failure"]
+                & ep["stable"]
             )
             if float(passed.sum() / ep["stable"].sum()) >= 0.2:
                 p.level = min(1.0, p.level + 0.25)
@@ -602,7 +608,9 @@ def main():
                 run("evaluate", report, checkpoint, root, folder)
             if cfg.video:
                 gallery(out / "calibration", out / "heldout", out / "rollouts.html")
-                print(f"Offline videos and scores in {out / 'rollouts.html'}", flush=True)
+                print(
+                    f"Offline videos and scores in {out / 'rollouts.html'}", flush=True
+                )
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from superdex.hybrid.multipolicy import Policy, make_actor
 from superdex.hybrid.objects import ROOT, properties
 from superdex.hybrid.replay import Replay
 from superdex.hybrid.simulator import Simulator
-from superdex.hybrid.skills import TASKS, increment, score
+from superdex.hybrid.skills import TASKS, increment, metrics, score
 
 
 def settings():
@@ -119,6 +119,36 @@ class Objects(unittest.TestCase):
                 s[:, 0] += 0.01
                 perturbed = p.combine(raw, base, base, base, phase, s)
                 self.assertGreater(float((perturbed - nominal).abs().max()), 0.01)
+
+    def test_nonfinite_world_does_not_poison_collection(self):
+        env = Simulator("pen", False, 4, "cpu")
+        native_step = env.step
+        step = 0
+
+        def inject(action):
+            nonlocal step
+            step += 1
+            self.assertTrue(torch.isfinite(action).all())
+            state, contact, touch = native_step(action)
+            if step >= 2:
+                state[0, 0] = torch.nan
+            return state, contact, touch
+
+        commands = torch.zeros(1, 8, 20)
+        baseline = collect(env, "pen_spin", 8, 42, commands=commands, nominal=True)
+        env.step = inject
+        ep = collect(env, "pen_spin", 8, 42, commands=commands, nominal=True)
+        self.assertTrue(ep["stable"][0])
+        self.assertEqual(metrics(ep)["numerical_failures"], 1)
+        self.assertEqual(ep["valid"][0].sum().item(), 1)
+        self.assertFalse(ep["success"][0])
+        self.assertFalse(ep["drop"][0])
+        for key in ("s", "c", "a", "valid", "reward"):
+            self.assertTrue(torch.isfinite(ep[key]).all(), key)
+            torch.testing.assert_close(ep[key][1:], baseline[key][1:])
+        replay = Replay(2)
+        replay.add(ep)
+        self.assertTrue(torch.isfinite(replay.draw(0, 64, 4)["target_s"]).all())
 
     def test_terminal_sampling_and_learning(self):
         torch.manual_seed(42)

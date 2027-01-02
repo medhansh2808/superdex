@@ -107,6 +107,8 @@ def collect(
 ):
     g = torch.Generator(device=env.device).manual_seed(seed + 124)
     s, c, base, valid = env.reset(seed, nominal)
+    stable = valid
+    numerical_failure = torch.zeros_like(valid)
     prev = older = base
     origin = s
     noise = torch.zeros_like(base)
@@ -136,12 +138,18 @@ def collect(
             )
             a = a + noise
         a = env.bound(a, prev, older)
+        finite_action = torch.isfinite(a).all(-1)
+        a = torch.where((valid & finite_action)[:, None], a, base)
         n, nc, touch = env.step(a)
+        finite_step = finite_action & torch.isfinite(n).all(-1)
+        numerical_failure = numerical_failure | (valid & ~finite_step)
+        valid = valid & finite_step
         if env.finger_flip:
             rows.setdefault("palm", []).append(env.palm_touch)
             rows.setdefault("min_tips", []).append(env.min_tips)
         # Preserve the measured terminal transition. Discard all later samples.
         n = torch.where(valid[:, None], n, s)
+        nc = torch.where(valid[:, None], nc, c)
         r, done, dp = reward(
             task,
             s,
@@ -156,6 +164,12 @@ def collect(
             False,
             finger_only=env.finger_flip,
         )
+        finite_reward = torch.isfinite(r) & torch.isfinite(total + dp)
+        numerical_failure = numerical_failure | (valid & ~finite_reward)
+        valid = valid & finite_reward
+        n = torch.where(valid[:, None], n, s)
+        nc = torch.where(valid[:, None], nc, c)
+        dp = torch.where(valid, dp, 0)
         for k, v in dict(
             a=a,
             s=n,
@@ -163,7 +177,7 @@ def collect(
             touch=touch,
             valid=valid,
             done=done.bool() & valid,
-            reward=r * valid,
+            reward=torch.where(valid, r, 0),
             progress_start=total,
         ).items():
             rows.setdefault(k, []).append(v)
@@ -181,6 +195,8 @@ def collect(
         raise FloatingPointError(f"Invalid simulator state for {task}")
     ep["base"] = base
     ep.update(score(task, ep, finger_only=env.finger_flip))
+    ep["stable"] = stable
+    ep["numerical_failure"] = numerical_failure
     return ep
 
 
@@ -204,7 +220,7 @@ def generate(env, task, cfg, log):
             - 3 * ep["drop"].float()
         )
         rank -= ((ep["progress"] / GOAL[task]) - 1).abs().clamp_max(2)
-        rank[~ep["stable"]] = -torch.inf
+        rank[~ep["stable"] | ep["numerical_failure"]] = -torch.inf
         k = int(rank.argmax())
         if float(rank[k]) > optimum:
             optimum = float(rank[k])

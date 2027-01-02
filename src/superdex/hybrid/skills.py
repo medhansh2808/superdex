@@ -203,4 +203,7 @@ def metrics(ep):
         simulator_return=float(avg(ep["reward"].sum(1))),
         duration=float(avg(ep["length"] * 0.02)),
         attempts=len(mask),
+        numerical_failures=int(ep["numerical_failure"].sum())
+        if "numerical_failure" in ep
+        else 0,
     )
